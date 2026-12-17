@@ -4,7 +4,8 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
-use vibebridge_core::config::ProxyMode;
+use vibebridge_cli::proxy::{VibeBridgeProxyConfig, run_proxy, run_wrap};
+use vibebridge_core::config::{CheckpointPolicy, ProxyMode};
 use vibebridge_core::packs::load_builtin_packs;
 
 #[derive(Debug, Parser)]
@@ -17,6 +18,10 @@ struct Cli {
     /// Initial interaction mode (coach | ghost | direct).
     #[arg(long, env = "VIBEBRIDGE_MODE", default_value = "coach", global = true)]
     mode: ProxyMode,
+
+    /// Automatic shadow checkpoint policy (always | smart | off). Defaults to `always` in Coach mode.
+    #[arg(long, env = "VIBEBRIDGE_CHECKPOINT", global = true)]
+    checkpoint: Option<CheckpointPolicy>,
 
     /// Extra domain packs to activate (repeatable, e.g. --pack rage-director).
     #[arg(long = "pack", global = true)]
@@ -89,6 +94,12 @@ async fn main() -> Result<()> {
     init_stderr_tracing();
     let cli = Cli::parse();
 
+    let proxy_config = VibeBridgeProxyConfig {
+        default_mode: cli.mode,
+        checkpoint_override: cli.checkpoint,
+        extra_packs: cli.packs,
+    };
+
     match cli.command {
         Command::ListPacks => {
             let packs = load_builtin_packs()?;
@@ -102,19 +113,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Wrap { agent_cmd } => {
-            bail!(
-                "vibebridge wrap ({:?}, mode={}) is scheduled for Slice S1 — see BACKLOG.md",
-                agent_cmd,
-                cli.mode
-            );
-        }
-        Command::Proxy => {
-            bail!(
-                "vibebridge proxy (mode={}) is scheduled for Slice S1 — see BACKLOG.md",
-                cli.mode
-            );
-        }
+        Command::Wrap { agent_cmd } => run_wrap(proxy_config, agent_cmd).await,
+        Command::Proxy => run_proxy(proxy_config).await,
         Command::DryRun { prompt, cwd } => {
             bail!(
                 "vibebridge dry-run ({:?}, cwd={:?}) is scheduled for Slice S3 — see BACKLOG.md",

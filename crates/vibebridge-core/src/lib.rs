@@ -6,4 +6,5 @@
 
 pub mod config;
 pub mod packs;
+pub mod session;
 pub mod transpiler;
