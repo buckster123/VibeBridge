@@ -350,6 +350,48 @@ pub fn init_repo_pack(workspace_root: &Path, force: bool) -> Result<PathBuf> {
     Ok(target)
 }
 
+/// Promotes a phrase -> technical specification mapping into the workspace's repo-shared
+/// `.vibe/pack.toml` (auto-creating `.vibe/pack.toml` via `init_repo_pack` if absent)
+/// using an atomic sibling temp-file + rename so existing guardrails and lingo are never clobbered.
+pub fn promote_slang_to_repo_pack(
+    workspace_root: &Path,
+    phrase: &str,
+    technical_spec: &str,
+) -> Result<PathBuf> {
+    let clean_phrase = phrase.trim();
+    let clean_spec = technical_spec.trim();
+    anyhow::ensure!(!clean_phrase.is_empty(), "slang phrase cannot be empty");
+    anyhow::ensure!(
+        !clean_spec.is_empty(),
+        "slang technical_spec cannot be empty"
+    );
+
+    let target = confine_path(workspace_root, Path::new(".vibe/pack.toml"))?;
+    if !target.is_file() {
+        init_repo_pack(workspace_root, false)?;
+    }
+
+    let existing_raw = std::fs::read_to_string(&target)
+        .with_context(|| format!("failed to read existing repo pack {:?}", target))?;
+    let mut pack = parse_pack_toml(&existing_raw)
+        .with_context(|| format!("failed to parse existing repo pack {:?}", target))?;
+
+    pack.team_lingo
+        .insert(clean_phrase.to_string(), clean_spec.to_string());
+
+    let serialized =
+        toml::to_string_pretty(&pack).context("failed to serialize updated .vibe/pack.toml")?;
+    parse_pack_toml(&serialized).context("updated .vibe/pack.toml failed round-trip validation")?;
+
+    let tmp_path = target.with_extension("toml.tmp");
+    std::fs::write(&tmp_path, serialized)
+        .with_context(|| format!("failed to write temporary pack {:?}", tmp_path))?;
+    std::fs::rename(&tmp_path, &target)
+        .with_context(|| format!("failed to atomically replace {:?}", target))?;
+
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,5 +558,44 @@ mod tests {
         // Second call without --force must fail honestly rather than clobbering edits.
         assert!(init_repo_pack(tmp.path(), false).is_err());
         assert!(init_repo_pack(tmp.path(), true).is_ok());
+    }
+
+    #[test]
+    fn promote_slang_auto_creates_pack_and_preserves_existing_entries() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"arena\"\n[dependencies]\nbevy = \"0.15\"\n",
+        )
+        .unwrap();
+
+        let p1 = promote_slang_to_repo_pack(
+            tmp.path(),
+            "big boom juice",
+            "65ms hitstop + 0.5 trauma camera shake",
+        )
+        .expect("first promote auto-initializes .vibe/pack.toml");
+        assert!(p1.is_file());
+
+        promote_slang_to_repo_pack(
+            tmp.path(),
+            "goblin swarm mode",
+            "Boids separation + 80ms staggered spawn",
+        )
+        .expect("second promote preserves existing entries");
+
+        let loaded = load_repo_pack(tmp.path()).unwrap().unwrap();
+        assert!(loaded.pack.extends.contains(&"gamedev".to_string()));
+        assert_eq!(
+            loaded.team_lingo.get("big boom juice").map(String::as_str),
+            Some("65ms hitstop + 0.5 trauma camera shake")
+        );
+        assert_eq!(
+            loaded
+                .team_lingo
+                .get("goblin swarm mode")
+                .map(String::as_str),
+            Some("Boids separation + 80ms staggered spawn")
+        );
     }
 }
