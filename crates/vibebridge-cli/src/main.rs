@@ -16,7 +16,10 @@ use vibebridge_core::transpiler::{
     ActiveVocabItem, TranspileDecision, TranspileInput, build_external_backend,
     render_worker_markdown,
 };
-use vibebridge_voice::audio::list_audio_devices_report;
+use vibebridge_voice::audio::{
+    AudioBackendKind, list_audio_devices_report, select_healthy_capture_device,
+};
+use vibebridge_voice::denoise::DEFAULT_VAD_PROB_THRESHOLD;
 use vibebridge_voice::duplex::{DEFAULT_GRACE_WINDOW_MS, DEFAULT_SILENCE_TAIL_MS};
 use vibebridge_voice::env::{
     VoiceBackendKind, VoiceKeyStore, newcomer_onboarding_guide, save_env_key,
@@ -164,6 +167,9 @@ enum VoiceAction {
         /// Local VAD voice energy threshold in dBFS (default -34.0; raise to -26.0 in noisy rooms).
         #[arg(long, default_value_t = -34.0, allow_hyphen_values = true)]
         vad_dbfs: f32,
+        /// RNNoise neural voice-dynamism probability gate (0.1..0.95, default 0.60; higher rejects more background noise).
+        #[arg(long, default_value_t = DEFAULT_VAD_PROB_THRESHOLD)]
+        vad_prob: f32,
         /// Optional PipeWire target or ALSA device for microphone capture.
         #[arg(long)]
         capture_device: Option<String>,
@@ -173,12 +179,18 @@ enum VoiceAction {
         /// Workspace root passed to the ACP worker (defaults to current working directory).
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Automatically create `--cwd` directory if it does not exist yet.
+        #[arg(long)]
+        create_cwd: bool,
         /// Disable local mic/speaker subprocesses (keyboard/text-only mode for headless testing).
         #[arg(long)]
         no_audio: bool,
         /// Keep mic live but mute spoken TTS output (visual Live Mirror only).
         #[arg(long)]
         mute_tts: bool,
+        /// Enable open simultaneous talk-over barge-in while coach speaks (use with headphones; bare laptop speakers use echo-guard by default).
+        #[arg(long)]
+        headphones: bool,
         /// Auto-approve worker tool permission prompts hands-free (guarded by Shadow Git checkpoints).
         #[arg(long)]
         auto_approve: bool,
@@ -557,15 +569,32 @@ async fn run_voice_command(
             grace_ms,
             silence_tail_ms,
             vad_dbfs,
+            vad_prob,
             capture_device,
             playback_device,
             cwd,
+            create_cwd,
             no_audio,
             mute_tts,
+            headphones,
             auto_approve,
             agent_cmd,
         } => {
             let root = resolve_cwd(cwd)?;
+            if !root.exists() {
+                if create_cwd {
+                    std::fs::create_dir_all(&root).with_context(|| {
+                        format!("failed to create workspace directory {}", root.display())
+                    })?;
+                } else {
+                    bail!(
+                        "Workspace directory \"{}\" does not exist yet.\n\
+                         Run `mkdir -p \"{}\"` first, or pass `--create-cwd` to create it automatically.",
+                        root.display(),
+                        root.display()
+                    );
+                }
+            }
             run_voice_start(
                 proxy_config,
                 VoiceStartOptions {
@@ -577,10 +606,12 @@ async fn run_voice_command(
                     grace_ms,
                     silence_tail_ms,
                     vad_threshold_dbfs: vad_dbfs,
+                    vad_prob_threshold: vad_prob,
                     capture_device,
                     playback_device,
                     no_audio,
                     mute_tts,
+                    headphones,
                     auto_approve,
                     agent_cmd,
                 },
@@ -635,6 +666,13 @@ async fn run_voice_command(
                     .preferred_transport()
                     .unwrap_or("MISSING — install PipeWire (pipewire-utils) or ALSA (alsa-utils)")
             );
+            if let Ok(AudioBackendKind::PipeWire) = AudioBackendKind::detect() {
+                let sel = select_healthy_capture_device(AudioBackendKind::PipeWire, None).await;
+                match sel.notice {
+                    Some(msg) => println!("Mic Probe : {msg}"),
+                    None => println!("Mic Probe : default PipeWire mic healthy"),
+                }
+            }
             println!(
                 "Sidecars  : apex-stt(:8771)={} | apex-tts(:8770)={} | whisper-cpp={} | pocket-tts={} | espeak-ng={}",
                 yes_no(profile.sidecars.apex_stt_live),

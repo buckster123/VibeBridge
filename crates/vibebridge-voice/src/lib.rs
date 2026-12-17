@@ -4,6 +4,7 @@
 //! PipeWire/ALSA audio transport, and pluggable WebSocket/local engines cleanly modularized.
 
 pub mod audio;
+pub mod denoise;
 pub mod duplex;
 pub mod engine;
 pub mod env;

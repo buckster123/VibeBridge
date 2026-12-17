@@ -82,7 +82,11 @@ pub fn build_gemini_setup_frame(config: &VoiceSessionConfig, model: &str) -> Val
             "outputAudioTranscription": {},
             "realtimeInputConfig": {
                 "automaticActivityDetection": {
-                    "disabled": false
+                    "disabled": false,
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                    "prefixPaddingMs": 120,
+                    "silenceDurationMs": 650
                 },
                 "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
             },
