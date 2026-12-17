@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use vibebridge_core::checkpoint::CheckpointManager;
 use vibebridge_core::config::{CheckpointPolicy, ProxyMode};
 use vibebridge_core::session::{
     SessionCoreState, SlashCommandAction, TurnSnapshot, VIBEBRIDGE_MODE_CONFIG_ID,
@@ -409,12 +410,32 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
                             return responder.respond(PromptResponse::new(StopReason::EndTurn));
                         }
                         SlashCommandAction::Undo => {
-                            emit_agent_message(
-                                &cx,
-                                req.session_id,
-                                "🪞 Shadow checkpoint rollback (`/undo`) lands in Slice S2 — no files were modified."
-                                    .to_string(),
-                            )?;
+                            let cwd = {
+                                let mut rt = rt_prompt.lock().expect("proxy runtime lock poisoned");
+                                let entry = ensure_session_entry(
+                                    &mut rt.sessions,
+                                    &req.session_id,
+                                    &cfg_prompt,
+                                );
+                                entry.core.aborted_turn = None;
+                                entry.core.cwd.clone()
+                            };
+                            let msg = match CheckpointManager::init(&cwd)
+                                .and_then(|mgr| mgr.restore_latest())
+                            {
+                                Ok(Some(meta)) => format!(
+                                    "🪞 Restored shadow checkpoint `{}` (\"{}\"). Real git HEAD and staged hunks were untouched.",
+                                    meta.id, meta.reason
+                                ),
+                                Ok(None) => {
+                                    "🪞 No VibeBridge shadow checkpoints available to restore in this workspace."
+                                        .to_string()
+                                }
+                                Err(err) => {
+                                    format!("🪞 Shadow checkpoint rollback failed: {err}")
+                                }
+                            };
+                            emit_agent_message(&cx, req.session_id, msg)?;
                             return responder.respond(PromptResponse::new(StopReason::EndTurn));
                         }
                         SlashCommandAction::PackPromote {

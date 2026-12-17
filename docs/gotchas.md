@@ -25,7 +25,8 @@
 
 ## Shadow Git Checkpoints
 
-- **Shadow checkpoints MUST NEVER touch `HEAD` or the user's real `.git/index`.** Both `create_snapshot` (`git add -A`, `git write-tree`) AND `restore_latest` (`git checkout <sha> -- .`) MUST pass an isolated temporary `GIT_INDEX_FILE` and delete it afterward. `remove_files_absent_from` MUST never delete `.git/` or `.vibe/` — **don't run plain `git add`, `git commit`, or bare `git checkout <sha> -- .` against the user's live index.**
+- **Shadow checkpoints MUST NEVER touch `HEAD` or the user's real `.git/index`.** Both `create_snapshot` (`git add -A`, `git write-tree`) AND `restore_latest` (`git checkout <sha> -- .` and `git ls-files`) MUST pass an isolated temporary `GIT_INDEX_FILE` (cleaned up via RAII drop guard) and never delete `.git/` or `.vibe/` — **don't run plain `git add`, `git commit`, or bare `git checkout <sha> -- .` against the user's live index.**
+- **Git `creatordate` has 1-second resolution — sort shadow refs by zero-padded `refname`.** Rapid back-to-back snapshots within the same second tie on `--sort=-creatordate`. Using `turn-{millis:016}-{seq:06}` IDs with `--sort=-refname` guarantees deterministic LIFO undo ordering and exact retention pruning — **don't rely on `--sort=-creatordate` alone.**
 
 ## SQLite Mastery Ledger
 
