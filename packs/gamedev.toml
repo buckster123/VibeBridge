@@ -1,0 +1,42 @@
+[pack]
+name = "gamedev"
+description = "Maps sensory 'game feel' complaints (floaty, clunky, unfair, weak hits) to proven game-programming patterns."
+
+[architecture_guardrails]
+rules = [
+  "Keep movement physics and timers framerate-independent (delta-time / fixed timestep).",
+  "Expose magic game-feel numbers (durations, forces, damping) as named, easily tunable constants at the top of the module.",
+]
+
+[team_lingo]
+"less unfair ledge jumps" = "Add a 120ms post-ledge grace timer (coyote time) allowing jump execution briefly after losing ground contact."
+"jump didn't register when landing" = "Add a 100ms pre-land input buffer so pressing jump slightly before touching the ground fires on impact."
+"floaty moon jump" = "Apply asymmetric gravity: increase gravity multiplier by 1.8x-2.5x after jump apex and cut upward velocity on early button release."
+"hits feel like wet noodles" = "Add 50-75ms hitstop frame-freeze on impact, trauma-based decaying camera shake, directional knockback impulse, and a 1-frame white flash."
+"snappy dodge roll" = "Drive roll velocity with a fast ease-out curve (burst front-loaded speed, brief recovery frames) plus configurable invincibility frames (i-frames)."
+"camera feels stiff / nauseating" = "Use critically damped spring smoothing with velocity look-ahead and a subtle deadzone window."
+
+[[vocab_curriculum]]
+sensory_trigger = "unfair ledge jump / fell right before pressing jump"
+term = "coyote time"
+plain_gloss = "a tiny ~0.12s grace window letting players still jump right after running off a ledge"
+
+[[vocab_curriculum]]
+sensory_trigger = "pressed jump slightly before hitting the floor and nothing happened"
+term = "input buffering"
+plain_gloss = "remembering a button press for ~0.1s early so it fires the instant the character lands"
+
+[[vocab_curriculum]]
+sensory_trigger = "punches / sword hits feel weightless"
+term = "hitstop"
+plain_gloss = "freezing the attacker and target for a split-second (50ms) on impact to sell heavy force"
+
+[[vocab_curriculum]]
+sensory_trigger = "getting hit mid-roll feels cheap"
+term = "i-frames"
+plain_gloss = "invincibility frames during the core of a dodge animation where incoming hitboxes are ignored"
+
+[[vocab_curriculum]]
+sensory_trigger = "camera snaps harshly or wobbles uncontrollably"
+term = "critically damped spring"
+plain_gloss = "smooth physics follow math that catches up quickly without overshooting or jiggling"

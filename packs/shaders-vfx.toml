@@ -1,0 +1,76 @@
+[pack]
+name = "shaders-vfx"
+description = "Maps plain visual/sensory descriptions of materials, lighting, retro crunch, and trippy effects into concrete shader math and post-processing pipelines."
+
+[transpiler_behavior]
+strip_emotional_filler = true
+swarm_safety_cap = 3
+
+[architecture_guardrails]
+rules = [
+  "Match the exact shading language detected in Repo Radar (WGSL, GLSL ES 3.0, Godot Spatial/CanvasItem, Three.js TSL/ShaderMaterial, or HLSL)—do not mix syntax.",
+  "Avoid hard `step()` aliasing on procedural edges; use analytic derivatives (`fwidth()` + `smoothstep()`) for crisp, resolution-independent anti-aliasing.",
+  "Normalize UV coordinates and correct for viewport aspect ratio (`uv.x *= resolution.x / resolution.y`) before computing radial distances or SDF shapes.",
+  "Wrap or modulo elapsed time uniforms cleanly and expose speed, intensity, palette colors (in linear space where applicable), and scale as named uniforms/constants.",
+]
+
+[team_lingo]
+# --- Water, Glass & Liquid UI ---
+"bubbly white stuff where water touches rocks" = "Sample scene depth vs. fragment depth; apply a noise-modulated intersection foam band using smoothstep over the depth delta, plus subtle shoreline alpha fade."
+"thick liquid Apple glass bending stuff behind it" = "Sample background pass texture with screen-space UV refraction offset derived from surface normal / SDF gradient, add subtle RGB chromatic dispersion at grazing angles, inner specular highlight, and frosted mip/blur fallback."
+"underwater / heat-haze wobble" = "Displace screen or texture UVs using two scrolling octaves of 2D simplex/gradient noise moving at non-harmonic velocities."
+"shimmery pool light patterns on the floor" = "Overlay animated Voronoi cellular noise (minimum edge distance or dual-layer min blend) modulated by surface upward normal and depth attenuation."
+
+# --- Retro, Anime & Stylized Art ---
+"crusty 90s PS1 wobble" = "Snap view-space or clip-space vertex positions to a coarse low-res grid (vertex jitter), emulate affine UV warping (reduced/disabled perspective division where supported), quantize color channels to 5-bit, and apply a 4x4 Bayer ordered dithering matrix."
+"Studio Ghibli / anime cartoon look" = "Quantize diffuse N·L lighting into 2-3 discrete cel bands smoothed with `fwidth()`, tint shadow bands toward warm/cool ambient sky color rather than black, add a stepped specular highlight, and render view-consistent outlines via inverted back-face hull or depth-normal Sobel edge detection."
+"hand-painted oil brushstroke filter" = "Apply an anisotropic Kuwahara post-processing pass aligned to the local structure tensor (image gradient eigenvectors) so colors flatten into directional painterly strokes while preserving sharp silhouette edges."
+"comic book halftone dots" = "Compute local luminance and compare against a rotated 2D UV sine-grid dot SDF scaled by shadow darkness, anti-aliased with `fwidth()`."
+
+# --- Glow, Sci-Fi, Destruction & Procedural Trippy ---
+"give it crazy neon aura / laser glow" = "Drive emissive color values above 1.0 in HDR space paired with a mip-chain dual-Kawase or Gaussian threshold bloom pass, plus a Fresnel `(1.0 - saturate(dot(N, V)))^p` rim glow."
+"burn / disintegrate into glowing embers" = "Sample 3D or UV fractal Brownian motion (fBm) noise against an animated dissolve threshold; discard fragments below threshold and blend a high-emission hot color ramp across a narrow `smoothstep` border band."
+"glitchy sci-fi hologram" = "Combine world-space horizontal scanlines, steep Fresnel rim opacity, occasional hash-stepped horizontal UV slice jumps gated by time bursts, and slight RGB channel horizontal separation."
+"VHS / cyberpunk color split at screen edges" = "Apply radial chromatic aberration in post-processing: offset R, G, and B texture samples slightly along the center-to-UV vector scaled by squared radial distance from screen center."
+"melty lava lamp blobs merging together" = "Evaluate 2D/3D Signed Distance Fields (SDFs) and blend shapes with polynomial smooth-minimum (`smin`) so nearby forms stretch and fuse organically like liquid."
+"trippy infinite repeating geometry tunnel" = "Raymarch a 3D SDF scene using domain repetition (`p = mod(p + 0.5 * period, period) - 0.5 * period`) with subtle twist rotation along the Z-axis and exponential distance fog."
+
+[[vocab_curriculum]]
+sensory_trigger = "jagged / pixelated procedural lines or circle edges"
+term = "fwidth anti-aliasing"
+plain_gloss = "measuring how fast a value changes per screen pixel so procedural edges stay razor-smooth at any zoom"
+
+[[vocab_curriculum]]
+sensory_trigger = "shapes melting and fusing smoothly like liquid blobs"
+term = "SDF smooth-min (smin)"
+plain_gloss = "math that blends distance fields together with a soft gooey bridge instead of a sharp crease"
+
+[[vocab_curriculum]]
+sensory_trigger = "retro 90s pixelated dot shading instead of smooth gradients"
+term = "Bayer ordered dithering"
+plain_gloss = "a repeating pixel threshold grid that fakes smooth shading using limited retro color palettes"
+
+[[vocab_curriculum]]
+sensory_trigger = "foam or glow right where a transparent surface intersects geometry"
+term = "depth-buffer intersection"
+plain_gloss = "comparing water/shield pixel depth against the scene depth behind it to highlight contact edges"
+
+[[vocab_curriculum]]
+sensory_trigger = "oil-painting smear look that still keeps object outlines crisp"
+term = "anisotropic Kuwahara filter"
+plain_gloss = "a post-process shader that blurs along brushstroke directions without smudging hard edges"
+
+[[vocab_curriculum]]
+sensory_trigger = "red/blue lens color fringing near edges or impacts"
+term = "chromatic aberration"
+plain_gloss = "splitting red, green, and blue channels slightly apart like light bending through a thick camera lens"
+
+[[vocab_curriculum]]
+sensory_trigger = "glowing silhouette edge on characters, glass, or shields"
+term = "Fresnel rim lighting"
+plain_gloss = "boosting brightness or reflection at shallow grazing angles around an object's outer contour"
+
+[[vocab_curriculum]]
+sensory_trigger = "infinite repeating pillars/tunnels without spawning thousands of meshes"
+term = "SDF domain repetition"
+plain_gloss = "folding space with modulo math so one shader formula draws infinite copies almost for free"

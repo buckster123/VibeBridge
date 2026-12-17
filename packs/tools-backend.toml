@@ -1,0 +1,37 @@
+[pack]
+name = "tools-backend"
+description = "Translates practical reliability, CLI ergonomics, and backend workflow requests into defensive systems patterns."
+
+[architecture_guardrails]
+rules = [
+  "Keep core domain logic in pure, deterministic functions isolated from CLI/HTTP/filesystem I/O so unit tests run offline.",
+  "Never silently swallow errors or fake success; surface concrete failure reasons and distinguish missing configuration from upstream errors.",
+]
+
+[team_lingo]
+"don't double-charge / don't create duplicates on retry" = "Require a caller-supplied idempotency key persisted atomically alongside the state transition so duplicate retries return the original result safely."
+"API kicks us off when we send too fast" = "Implement bounded exponential backoff with jitter honoring Retry-After headers and a sensible max-retry cap."
+"let me test it without breaking real files" = "Add a --dry-run flag that computes and prints the exact planned mutations without executing side effects."
+"loading the big list skips or duplicates items" = "Replace OFFSET pagination with keyset / opaque cursor pagination ordered by a stable tie-breaker column."
+"tell my other app automatically when a job finishes" = "Emit signed webhook POST notifications with HMAC-SHA256 verification headers, delivery timeouts, and background retry queues."
+"don't lose half-written files if it crashes" = "Write output to a sibling temporary file in the same directory, flush/sync, and atomically rename into place."
+
+[[vocab_curriculum]]
+sensory_trigger = "retrying a failed request creates duplicate records or double actions"
+term = "idempotency"
+plain_gloss = "designing an operation so running the same request twice has the exact same safe effect as running it once"
+
+[[vocab_curriculum]]
+sensory_trigger = "hammering an API after a timeout makes rate limits worse"
+term = "exponential backoff with jitter"
+plain_gloss = "waiting progressively longer between retries plus a small random offset so clients don't stampede the server together"
+
+[[vocab_curriculum]]
+sensory_trigger = "paged lists skip or duplicate rows when new items arrive"
+term = "cursor pagination"
+plain_gloss = "fetching the next page starting after the last seen item's ID/timestamp instead of counting fragile row offsets"
+
+[[vocab_curriculum]]
+sensory_trigger = "wanting to preview destructive CLI actions safely first"
+term = "dry-run mode"
+plain_gloss = "a preview flag that simulates every step and prints what would change without mutating disk or remote state"

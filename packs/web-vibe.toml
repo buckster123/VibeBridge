@@ -1,0 +1,36 @@
+[pack]
+name = "web-vibe"
+description = "Translates visual taste and UX smoothness requests into crisp frontend and state architecture specs."
+
+[architecture_guardrails]
+rules = [
+  "Prevent layout shift by reserving explicit aspect ratios or skeleton placeholders for async media/data.",
+  "Ensure interactive elements have hover, active-press scale, focus-visible rings, and loading/error states.",
+]
+
+[team_lingo]
+"feels laggy when clicking" = "Implement optimistic UI updates: mutate local UI state immediately on click and reconcile or roll back asynchronously if the request fails."
+"page jumps around while loading" = "Eliminate Cumulative Layout Shift (CLS) using fixed-dimension skeleton shimmer placeholders matching final content geometry."
+"frosted Apple glass look" = "Apply backdrop-filter blur (12-20px) with semi-transparent surface fill and a subtle 1px high-opacity inner border highlight."
+"animations feel robotic" = "Replace linear transitions with spring physics or custom cubic-bezier(0.22, 1, 0.36, 1) ease-out curves under 220ms."
+"search box spams every letter" = "Add a 250ms debounce to input changes and cancel stale in-flight requests via AbortController."
+
+[[vocab_curriculum]]
+sensory_trigger = "button waits for server before showing anything changed"
+term = "optimistic UI"
+plain_gloss = "updating the screen instantly when clicked while syncing with the server quietly in the background"
+
+[[vocab_curriculum]]
+sensory_trigger = "buttons and text jump down the page as images load"
+term = "layout shift"
+plain_gloss = "elements unexpectedly moving during load—fixed by reserving placeholder boxes (skeletons) upfront"
+
+[[vocab_curriculum]]
+sensory_trigger = "typing triggers way too many searches"
+term = "debouncing"
+plain_gloss = "waiting ~0.25s after the user pauses typing before firing the actual search"
+
+[[vocab_curriculum]]
+sensory_trigger = "animations start and stop mechanically like a robot"
+term = "easing curve"
+plain_gloss = "a speed curve (like fast-out, gentle-settle) that makes motion feel physical instead of linear"

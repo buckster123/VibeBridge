@@ -1,0 +1,8 @@
+/target
+*.swp
+*.swo
+.env
+.env.*
+.vibe/shadow.git/
+*.db-shm
+*.db-wal

@@ -1,0 +1,19 @@
+[package]
+name = "vibebridge-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core pure-Rust prompt transpiler, domain pack merger, repo radar, vocabulary ledger, and shadow checkpoint engine for VibeBridge."
+
+[dependencies]
+anyhow.workspace = true
+ignore.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true

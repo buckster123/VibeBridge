@@ -1,0 +1,23 @@
+# VibeBridge backlog — slice ledger
+
+> A slice gets its ✅ only when it is **tested, run live, and verified against field truth** — not merely when unit tests compile. Notes carry the date and verification evidence.
+
+---
+
+## v1 (Transparent ACP transpiler + coach + shadow undo)
+
+- [x] **S0 — Bootstrap** *(2026-12-17)*: Promoted initial drafts into `GEMINI.md`, `docs/CHARTER.md`, `docs/design.md`, `docs/gotchas.md`, `BACKLOG.md`, `README.md`; authored 5 built-in `packs/*.toml`; scaffolded 2-crate Rust workspace (`vibebridge-core` + `vibebridge-cli`), CI workflow, and offline pack-schema verification tests.
+- [ ] **S1 — Transparent ACP Pipe (Milestone 1)**: Wire `vibebridge wrap -- <agent-cmd>` (embedded `ConductorImpl`) and `vibebridge proxy` (`Proxy.v1()`), `session.notices` capability check, `vibebridge.mode` toolbar `SessionConfigOption`, slash command registration, and pass-through verification against a mock ACP agent + live `agy acp`.
+- [ ] **S2 — Core Engines (Radar, Packs & Shadow Checkpoints)**: Implement `radar.rs` (`ignore`-based `<2 KB` scanner + shader/stack detection), `packs.rs` (3-tier merge, `extends` inheritance + cycle guard, `vibebridge init-pack`), and `checkpoint.rs` (non-destructive shadow git snapshot/restore in git + non-git folders + `vibebridge checkpoint` CLI).
+- [ ] **S3 — Frontline Transpiler, Live Mirror & `dry-run` (Milestone 2)**: Implement `transpiler.rs` (`TranspileDecision`, `CleanWorkOrder`, `FRONTLINE_SYSTEM_PROMPT`, `render_worker_markdown`, `OpenAiCompatBackend`, `GeminiBackend`, `AnthropicBackend`, `MockBackend`), `vibebridge dry-run`, Live Mirror emission, `/peek`, `CancelNotification` abort recovery, and passive 3-item reverse file-edit breadcrumbs.
+- [ ] **S4 — Faded Scaffolding Mastery Ledger (Milestone 3)**: Implement `ledger.rs` (bundled `rusqlite` `vocab_mastery` + `personal_slang`), pre-prompt adoption detection, Rule of One enforcement, `/pack promote <phrase> = <spec>` writing safely to `.vibe/pack.toml`.
+- [ ] **S5 — Live Field Verification & Polish (Milestone 4)**: End-to-end live field test through `vibebridge wrap -- agy acp` (and Zed / Claude Code) exercising `Coach`, `Clarify`, mid-flight `Cancel`, `RollbackOnly`, `Direct` breadcrumbs, and co-dev `.vibe/pack.toml` sharing; README Imaginarium banner (after André approval); release build & install docs.
+
+---
+
+## Post-v1 parking
+
+- **S6 — Optional Voice & Prosody Companion (Milestone 5 Stretch)**: Separate optional crate `crates/vibebridge-voice` (`cpal` + `whisper-rs`) for push-to-talk + vocal volume/repetition emphasis tagging (`[emphasis: high]`) before sending prompts over ACP.
+- **ACP v2 Protocol Router**: Dual v1/v2 `Proxy.protocol_router()` once ACP v2 exits `unstable_protocol_v2` and major editors adopt it.
+- **Subprocess CLI Frontline Backend**: Optional `agy -p --json-schema` / local `llama-cli` frontline provider for zero-API-key local users.
+- **Community Pack Registry / `vibebridge pack add`**: Pull shareable domain packs (Godot, Roblox/Luau, Audio DSP, Music/Shaders) from Git URLs.

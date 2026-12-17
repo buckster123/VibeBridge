@@ -1,0 +1,36 @@
+[pack]
+name = "rage-director"
+description = "Translates high-energy streamer slang, storyboard rants, and macro yells into disciplined studio specs."
+extends = ["gamedev"]
+
+[transpiler_behavior]
+strip_emotional_filler = true
+suppress_worker_yapping = true
+swarm_safety_cap = 4
+
+[team_lingo]
+"mega cook" = "Build a complete, polished vertical slice—no placeholder stubs. Include secondary motion, easing, and visual feedback."
+"swarm it" = "Decompose work into parallel, non-overlapping sub-tasks grouped by domain (e.g., entities, environment, UI) with strict file boundaries."
+"zerg it" = "Maximum parallel task decomposition across independent asset/module variants with zero shared mutable state."
+"give it aura" = "Enhance silhouette readability from afar using emissive bloom, Fresnel rim shaders, contrast lighting, and rarity particle cues."
+"hallucinate on purpose" = "Avoid generic tropes; generate 3 wild, unconventional gameplay/visual variants with distinct mechanical hooks."
+"garbanzo" = "Playtest failed on game-feel. Revert the last change cleanly and isolate the root responsiveness or pacing bottleneck."
+"scrap it zone by zone" = "Roll back the monolithic implementation and rebuild incrementally one isolated, testable zone/component at a time."
+"just say boop" = "Zero conversational yapping. Run the code changes, verify compilation, and reply with a single-line status confirmation."
+"do the git thing" = "Stage and commit a clean working checkpoint (`git add -A && git commit`) before starting risky experimental edits."
+"handover to new boss" = "Write a concise HANDOVER.md summarizing architecture, completed systems, active bugs, and immediate next steps."
+
+[[vocab_curriculum]]
+sensory_trigger = "lighting looks flat / plastic / fake"
+term = "global illumination"
+plain_gloss = "light bouncing naturally off nearby colored surfaces instead of harsh single-bulb shadows"
+
+[[vocab_curriculum]]
+sensory_trigger = "looks boring from far away / no aura"
+term = "Fresnel rim lighting"
+plain_gloss = "a glowing edge highlight around a 3D silhouette that makes characters or rare loot pop from afar"
+
+[[vocab_curriculum]]
+sensory_trigger = "do everything at once without agents stepping on each other"
+term = "task decomposition"
+plain_gloss = "splitting features along clean file boundaries so parallel workers don't overwrite the same code"
