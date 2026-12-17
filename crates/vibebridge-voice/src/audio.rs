@@ -61,7 +61,7 @@ impl AudioBackendKind {
 }
 
 enum MicDriver {
-    Subprocess(Child),
+    Subprocess(Box<Child>),
     #[cfg(not(target_os = "linux"))]
     NativeCpal {
         stop_tx: Option<std::sync::mpsc::Sender<()>>,
@@ -154,7 +154,7 @@ impl MicCaptureStream {
         });
 
         Ok(Self {
-            driver: MicDriver::Subprocess(child),
+            driver: MicDriver::Subprocess(Box::new(child)),
             rx,
         })
     }
