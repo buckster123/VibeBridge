@@ -22,3 +22,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vibebridge-core = { path = "../vibebridge-core" }
+
+[dev-dependencies]
+futures = "0.3"
+tokio-util = { version = "0.7", features = ["compat"] }
