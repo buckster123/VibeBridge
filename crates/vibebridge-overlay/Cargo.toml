@@ -15,3 +15,6 @@ tokio.workspace = true
 tracing.workspace = true
 vibebridge-core = { path = "../vibebridge-core" }
 wgpu.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["wayland", "x11"] }

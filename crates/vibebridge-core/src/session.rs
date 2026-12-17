@@ -118,7 +118,7 @@ impl RecentFilesRing {
             Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().into_owned(),
             _ => path.to_string_lossy().into_owned(),
         };
-        let normalized = display.trim().to_string();
+        let normalized = display.trim().replace('\\', "/");
         if normalized.is_empty() {
             return;
         }

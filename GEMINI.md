@@ -91,7 +91,7 @@ cargo build --workspace
 
 | File | Load when working on |
 |------|----------------------|
-| [`docs/CHARTER.md`](docs/CHARTER.md) | **Binding decisions `D1`–`D12`, scope fence, phases — read before non-trivial work** |
+| [`docs/CHARTER.md`](docs/CHARTER.md) | **Binding decisions `D1`–`D13`, scope fence, phases — read before non-trivial work** |
 | [`docs/design.md`](docs/design.md) | **The contract** — ACP wire hooks, transpiler schema, packs, SQLite ledger, shadow git |
 | [`docs/voice-design.md`](docs/voice-design.md) | **The S6 voice contract** — duplex barge-in state machine, Gemini Live / Grok / Local cascade, hardware doctor |
 | [`docs/overlay-design.md`](docs/overlay-design.md) | **The S7 floating overlay contract** — `eframe`/`wgpu` WGSL audio-reactive orb, Boomer Control Drawer, main-thread model |

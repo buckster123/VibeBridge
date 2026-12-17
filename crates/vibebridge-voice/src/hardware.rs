@@ -7,6 +7,7 @@ use crate::env::{VoiceBackendKind, VoiceKeyStore};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
 use std::time::Duration;
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 /// Detected GPU summary (NVIDIA CUDA, AMD ROCm, or integrated graphics).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +18,8 @@ pub struct GpuInfo {
     pub is_integrated: bool,
 }
 
-/// Detected local audio capture/playback CLI availability.
+/// Detected local audio capture/playback availability across Linux (PipeWire/ALSA),
+/// macOS (CoreAudio via `cpal`), and Windows (WASAPI via `cpal`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioToolsInfo {
     pub has_pw_record: bool,
@@ -26,6 +28,7 @@ pub struct AudioToolsInfo {
     pub has_aplay: bool,
     pub has_wpctl: bool,
     pub has_espeak_ng: bool,
+    pub has_native_cpal: bool,
 }
 
 impl AudioToolsInfo {
@@ -36,6 +39,14 @@ impl AudioToolsInfo {
             Some("PipeWire (pw-record / pw-play)")
         } else if self.has_arecord && self.has_aplay {
             Some("ALSA (arecord / aplay)")
+        } else if self.has_native_cpal {
+            if cfg!(target_os = "macos") {
+                Some("CoreAudio (native)")
+            } else if cfg!(windows) {
+                Some("WASAPI (native)")
+            } else {
+                Some("Native OS Audio (cpal)")
+            }
         } else {
             None
         }
@@ -96,9 +107,8 @@ impl HardwareProfile {
         let cpu_threads = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
-        let cpu_model = probe_cpu_model();
-        let (total_ram_mb, available_ram_mb) = probe_linux_meminfo();
-        let gpus = probe_gpus();
+        let (cpu_model, total_ram_mb, available_ram_mb) = probe_cpu_and_memory();
+        let gpus = probe_gpus(&cpu_model, total_ram_mb);
         let audio = AudioToolsInfo {
             has_pw_record: command_exists("pw-record"),
             has_pw_play: command_exists("pw-play"),
@@ -106,6 +116,7 @@ impl HardwareProfile {
             has_aplay: command_exists("aplay"),
             has_wpctl: command_exists("wpctl"),
             has_espeak_ng: command_exists("espeak-ng"),
+            has_native_cpal: cfg!(not(target_os = "linux")),
         };
         let sidecars = LocalSidecarsInfo {
             apex_stt_live: loopback_port_open(8771),
@@ -268,11 +279,26 @@ impl HardwareProfile {
     }
 }
 
-fn command_exists(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .output()
-        .is_ok_and(|o| o.status.success())
+/// Pure-Rust cross-platform `PATH` lookup (zero external `which` binary; checks `.exe`/`.cmd`/`.bat` on Windows).
+#[must_use]
+pub fn command_exists(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                if dir.join(format!("{bin}.{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn loopback_port_open(port: u16) -> bool {
@@ -280,36 +306,21 @@ fn loopback_port_open(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
-fn probe_cpu_model() -> String {
-    if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
-        for line in cpuinfo.lines() {
-            if let Some(rest) = line.strip_prefix("model name")
-                && let Some((_, val)) = rest.split_once(':')
-            {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-        }
-    }
-    "Unknown CPU".to_string()
-}
-
-fn probe_linux_meminfo() -> (u64, u64) {
-    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
-        return (0, 0);
-    };
-    let mut total_kb = 0u64;
-    let mut avail_kb = 0u64;
-    for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total_kb = parse_first_u64(rest);
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail_kb = parse_first_u64(rest);
-        }
-    }
-    (total_kb / 1024, avail_kb / 1024)
+fn probe_cpu_and_memory() -> (String, u64, u64) {
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing())
+            .with_memory(MemoryRefreshKind::everything()),
+    );
+    let cpu_model = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown CPU".to_string());
+    let total_ram_mb = sys.total_memory() / (1024 * 1024);
+    let available_ram_mb = sys.available_memory() / (1024 * 1024);
+    (cpu_model, total_ram_mb, available_ram_mb)
 }
 
 fn parse_first_u64(s: &str) -> u64 {
@@ -319,10 +330,10 @@ fn parse_first_u64(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn probe_gpus() -> Vec<GpuInfo> {
+fn probe_gpus(cpu_model: &str, total_ram_mb: u64) -> Vec<GpuInfo> {
     let mut gpus = Vec::new();
 
-    // 1. NVIDIA via `nvidia-smi`
+    // 1. NVIDIA via `nvidia-smi` (works on Linux AND Windows!)
     if let Ok(out) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,memory.total",
@@ -345,7 +356,7 @@ fn probe_gpus() -> Vec<GpuInfo> {
         }
     }
 
-    // 2. AMD via `rocm-smi`
+    // 2. AMD via `rocm-smi` (Linux)
     if gpus.is_empty()
         && let Ok(out) = Command::new("rocm-smi")
             .args(["--showproductname", "--showmeminfo", "vram"])
@@ -386,6 +397,20 @@ fn probe_gpus() -> Vec<GpuInfo> {
         }
     }
 
+    // 3. Apple Silicon unified-memory Metal GPU (macOS)
+    #[cfg(target_os = "macos")]
+    if gpus.is_empty() && cpu_model.to_ascii_lowercase().contains("apple") {
+        let usable_metal_mb = total_ram_mb.saturating_mul(3) / 4;
+        gpus.push(GpuInfo {
+            vendor: "Apple".into(),
+            name: format!("{cpu_model} GPU (Metal Unified Memory)"),
+            dedicated_vram_mb: usable_metal_mb,
+            is_integrated: total_ram_mb < 24_000,
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (cpu_model, total_ram_mb);
+
     gpus
 }
 
@@ -413,6 +438,7 @@ mod tests {
                 has_aplay: true,
                 has_wpctl: true,
                 has_espeak_ng: true,
+                has_native_cpal: false,
             },
             sidecars: LocalSidecarsInfo {
                 apex_stt_live: has_local_stt,

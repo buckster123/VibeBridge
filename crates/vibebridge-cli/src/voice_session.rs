@@ -5,9 +5,8 @@
 
 use crate::proxy::{ProxyInspector, VibeBridgeProxy, VibeBridgeProxyConfig};
 use crate::setup::{
-    collect_setup_diagnostics_inner, current_vibebridge_bin_path, default_linux_applications_dir,
-    default_zed_settings_path, detect_harnesses, install_linux_desktop_entry,
-    wire_zed_agent_server,
+    collect_setup_diagnostics_inner, current_vibebridge_bin_path, default_zed_settings_path,
+    detect_harnesses, install_platform_launcher, wire_zed_agent_server,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -20,7 +19,9 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{AcpAgent, ByteStreams, Client, ConnectTo};
 use agent_client_protocol_conductor::{ConductorImpl, ProxiesAndAgent};
 use anyhow::{Context, Result, bail};
-use std::io::Write;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1430,17 +1431,11 @@ pub fn handle_overlay_setup_action(
                 .find(|h| h.is_installed())
                 .map(|h| h.full_agent_cmd())
                 .unwrap_or_else(|| vec!["agy".into(), "acp".into(), "--disable-telemetry".into()]);
-            let msg = match default_linux_applications_dir() {
-                Some(apps_dir) => match install_linux_desktop_entry(
-                    &apps_dir,
-                    &current_vibebridge_bin_path(),
-                    Some(&agent_cmd),
-                ) {
+            let msg =
+                match install_platform_launcher(&current_vibebridge_bin_path(), Some(&agent_cmd)) {
                     Ok(path) => format!("✅ App menu launcher installed -> {}", path.display()),
                     Err(err) => format!("⚠️ App menu install failed: {err}"),
-                },
-                None => "⚠️ Could not resolve ~/.local/share/applications.".into(),
-            };
+                };
             if let Ok(mut snap) = snapshot.lock() {
                 snap.setup.feedback = msg;
             }
@@ -2009,85 +2004,69 @@ fn print_hud_event(ev: &VoiceHudEvent) {
     }
 }
 
-/// RAII guard restoring Unix TTY settings cleanly when leaving raw hotkey mode.
+/// RAII guard restoring cross-platform terminal raw mode cleanly on exit (Linux, macOS, Windows).
 struct RawTtyGuard {
     restore: bool,
 }
 
 impl Drop for RawTtyGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
         if self.restore {
-            let _ = std::process::Command::new("stty")
-                .args(["icanon", "echo"])
-                .status();
+            let _ = disable_raw_mode();
         }
     }
 }
 
 fn spawn_tty_key_reader(control_tx: mpsc::Sender<VoiceControlKey>) -> RawTtyGuard {
-    #[cfg(unix)]
-    {
-        use std::io::{IsTerminal, Read};
-        if !std::io::stdin().is_terminal() {
-            return RawTtyGuard { restore: false };
-        }
-        let ok = std::process::Command::new("stty")
-            .args(["-icanon", "-echo", "min", "1", "time", "0"])
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            return RawTtyGuard { restore: false };
-        }
+    if !std::io::stdin().is_terminal() || enable_raw_mode().is_err() {
+        return RawTtyGuard { restore: false };
+    }
 
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin();
-            let mut byte = [0u8; 1];
-            while stdin.read_exact(&mut byte).is_ok() {
-                let key = match byte[0] {
-                    b' ' => Some(VoiceControlKey::SpaceInterruptOrMute),
-                    b'\r' | b'\n' => Some(VoiceControlKey::EnterDispatchNow),
-                    0x1b => Some(VoiceControlKey::EscCancelAll),
-                    b'u' | b'U' => Some(VoiceControlKey::UndoCheckpoint),
-                    b'm' | b'M' => Some(VoiceControlKey::CycleMode),
-                    b'y' | b'Y' => Some(VoiceControlKey::ApprovePermission),
-                    b'n' | b'N' => Some(VoiceControlKey::DenyPermission),
-                    b'q' | b'Q' | 0x03 => Some(VoiceControlKey::Quit),
-                    b't' | b'T' => {
-                        // Temporarily restore cooked echo so the user can type a prompt comfortably!
-                        let _ = std::process::Command::new("stty")
-                            .args(["icanon", "echo"])
-                            .status();
-                        clear_meter_line();
-                        eprint!("⌨️  Type prompt > ");
-                        let _ = std::io::stderr().flush();
-                        let mut line = String::new();
-                        let read_ok = std::io::stdin().read_line(&mut line).is_ok();
-                        let _ = std::process::Command::new("stty")
-                            .args(["-icanon", "-echo", "min", "1", "time", "0"])
-                            .status();
-                        if read_ok && !line.trim().is_empty() {
-                            Some(VoiceControlKey::TypedPrompt(line.trim().to_string()))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(k) = key {
-                    let quit = matches!(k, VoiceControlKey::Quit);
-                    if control_tx.blocking_send(k).is_err() || quit {
-                        break;
+    std::thread::spawn(move || {
+        while let Ok(ev) = event::read() {
+            let Event::Key(key_ev) = ev else {
+                continue;
+            };
+            if key_ev.kind != KeyEventKind::Press {
+                continue;
+            }
+            let key = match key_ev.code {
+                KeyCode::Char(' ') => Some(VoiceControlKey::SpaceInterruptOrMute),
+                KeyCode::Enter => Some(VoiceControlKey::EnterDispatchNow),
+                KeyCode::Esc => Some(VoiceControlKey::EscCancelAll),
+                KeyCode::Char('c' | 'C') if key_ev.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Some(VoiceControlKey::Quit)
+                }
+                KeyCode::Char('u' | 'U') => Some(VoiceControlKey::UndoCheckpoint),
+                KeyCode::Char('m' | 'M') => Some(VoiceControlKey::CycleMode),
+                KeyCode::Char('y' | 'Y') => Some(VoiceControlKey::ApprovePermission),
+                KeyCode::Char('n' | 'N') => Some(VoiceControlKey::DenyPermission),
+                KeyCode::Char('q' | 'Q') => Some(VoiceControlKey::Quit),
+                KeyCode::Char('t' | 'T') => {
+                    // Temporarily restore cooked echo so the user can type a prompt comfortably!
+                    let _ = disable_raw_mode();
+                    clear_meter_line();
+                    eprint!("⌨️  Type prompt > ");
+                    let _ = std::io::stderr().flush();
+                    let mut line = String::new();
+                    let read_ok = std::io::stdin().read_line(&mut line).is_ok();
+                    let _ = enable_raw_mode();
+                    if read_ok && !line.trim().is_empty() {
+                        Some(VoiceControlKey::TypedPrompt(line.trim().to_string()))
+                    } else {
+                        None
                     }
                 }
+                _ => None,
+            };
+            if let Some(k) = key {
+                let quit = matches!(k, VoiceControlKey::Quit);
+                if control_tx.blocking_send(k).is_err() || quit {
+                    break;
+                }
             }
-        });
+        }
+    });
 
-        RawTtyGuard { restore: true }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = control_tx;
-        RawTtyGuard { restore: false }
-    }
+    RawTtyGuard { restore: true }
 }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use vibebridge_cli::proxy::{VibeBridgeProxyConfig, run_proxy, run_wrap};
-use vibebridge_cli::setup::{SetupCliOptions, run_setup_wizard};
+use vibebridge_cli::setup::{SetupCliOptions, read_secret_line_hidden, run_setup_wizard};
 use vibebridge_cli::voice_session::{
     VoiceOverlayBinding, VoiceStartOptions, run_overlay_mic_preview, run_voice_start,
     run_voice_start_with_overlay,
@@ -1090,21 +1090,19 @@ fn read_and_save_secret(
     prompt_label: &str,
     from_stdin_pipe: bool,
 ) -> Result<()> {
-    let mut raw = String::new();
-    if from_stdin_pipe {
+    let raw = if from_stdin_pipe {
+        let mut line = String::new();
         std::io::stdin()
-            .read_line(&mut raw)
+            .read_line(&mut line)
             .context("failed to read secret from stdin")?;
+        line
     } else {
         eprint!("Paste {prompt_label} (input hidden): ");
         let _ = std::io::stderr().flush();
-        let _echo_guard = TerminalEchoGuard::disable_if_tty();
-        std::io::stdin()
-            .read_line(&mut raw)
-            .context("failed to read secret interactively")?;
-        drop(_echo_guard);
+        let line = read_secret_line_hidden().context("failed to read secret interactively")?;
         eprintln!();
-    }
+        line
+    };
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1118,37 +1116,6 @@ fn read_and_save_secret(
         path.display()
     );
     Ok(())
-}
-
-/// Best-effort Unix TTY echo suppressor so pasted API keys never appear in scrollback.
-struct TerminalEchoGuard {
-    restore: bool,
-}
-
-impl TerminalEchoGuard {
-    fn disable_if_tty() -> Self {
-        #[cfg(unix)]
-        {
-            use std::io::IsTerminal;
-            if std::io::stdin().is_terminal() {
-                let ok = std::process::Command::new("stty")
-                    .arg("-echo")
-                    .status()
-                    .is_ok_and(|s| s.success());
-                return Self { restore: ok };
-            }
-        }
-        Self { restore: false }
-    }
-}
-
-impl Drop for TerminalEchoGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if self.restore {
-            let _ = std::process::Command::new("stty").arg("echo").status();
-        }
-    }
 }
 
 fn yes_no(b: bool) -> &'static str {

@@ -11,7 +11,8 @@ A transparent, single-binary Rust ACP proxy that transpiles raw creative intent,
 <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue">
 <img alt="rust" src="https://img.shields.io/badge/rust-2024-orange?logo=rust&logoColor=white">
 <img alt="ci" src="https://img.shields.io/github/actions/workflow/status/buckster123/VibeBridge/ci.yml?label=ci">
-<img alt="status" src="https://img.shields.io/badge/status-v0.4%20%C2%B7%20live-brightgreen">
+<img alt="status" src="https://img.shields.io/badge/status-v0.5%20%C2%B7%20live-brightgreen">
+<img alt="platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational">
 </p>
 
 </div>
@@ -30,26 +31,34 @@ VibeBridge sits transparently between your ACP editor (Zed, JetBrains, Neovim, v
 - **Optimistic Prompt Transpiler (3 Lanes):** Compiles plain sensory descriptions into structured, stack-grounded `CleanWorkOrder` specs (~90% immediate dispatch with opinionated defaults; only pauses to ask a visual A/B question on genuine structural forks).
 - **1-Line Live Mirror & Faded Scaffolding:** Shows `🪞 Translating "ledge jumps feel less unfair" → adding a 120ms post-ledge jump grace window (devs call this **coyote time**).` — introducing at most **one** term per turn (Rule of One), and automatically fading explanations once you start using the term naturally (persisted locally in SQLite).
 - **Boomer-Proof "Undo Garbanzo" Checkpoints:** Automatically captures non-destructive Shadow Git snapshots before every `Coach` dispatch under private refs (`refs/vibebridge/checkpoints/*`, or `.vibe/shadow.git` in plain folders with zero `git init`) without touching `HEAD` or staged hunks, so `/undo` or *"garbanzo, undo!"* rewinds bad turns in milliseconds.
-- **Full-Duplex Barge-In Voice Companion (`vibebridge voice`):** Built to survive chaotic, high-energy voice prompting ("xQc mode") — pure-Rust RNNoise neural denoiser/VAD (`nnnoiseless`), automatic broken-mic DC-rail healing, bare-laptop speaker echo-guard (plus `--headphones` open talk-over), `<20ms` playback kill on barge-in, an interruptible 1.2s staging grace window, acoustic prosody emphasis tagging (`[emphasis: high]`), mid-flight ACP `session/cancel` + Shadow Git undo, hardware self-discovery (`voice doctor`), and pluggable **Google Gemini Live** (API default), **xAI Grok Voice**, **OpenAI Realtime**, and **100% Local PipeWire Smart Cascade** backends.
-- **Floating Audio-Reactive WGSL Shader Orb & Boomer Control HUD (`--overlay` / `vibebridge overlay`):** Draggable, frameless always-on-top desktop widget featuring a 60fps WGSL liquid-mirror plasma orb (with a zero-GPU vector fallback via `--no-shader` or in-UI toggle), floating 1-line Live Mirror toast pills, and a click/right-click/hover expandable Boomer Control Drawer with big-button parity for every TUI action (`Mute/Cut`, `Send Now`, `Stop Worker`, `Undo Garbanzo`, `Coach/Ghost/Direct`, inline `Allow/Deny`, hybrid quick-type, and a built-in `⚙ Setup` tab).
-- **Boomer-Proof Installer & Onboarding (`vibebridge setup`):** 1-line SHA-256 verified Linux installer (`scripts/install.sh`) + built-in TUI and visual GUI (`vibebridge setup --gui`) onboarding wizard that auto-detects **Antigravity (`agy`)** and sibling ACP harnesses, probes mic & GPU health, stores voice API keys (`chmod 0600`), safely wires Zed (`--wire-zed` with automatic `.bak` backup), and installs a clickable Linux app menu icon (`--install-desktop`).
+- **Full-Duplex Barge-In Voice Companion (`vibebridge voice`):** Built to survive chaotic, high-energy voice prompting ("xQc mode") across **Linux (PipeWire/ALSA + DC-rail healing), macOS (native CoreAudio), and Windows 11 (native WASAPI)** — pure-Rust RNNoise neural denoiser/VAD (`nnnoiseless`), bare-laptop speaker echo-guard (plus `--headphones` open talk-over), `<20ms` playback kill on barge-in, an interruptible 1.2s staging grace window, acoustic prosody emphasis tagging (`[emphasis: high]`), mid-flight ACP `session/cancel` + Shadow Git undo, hardware self-discovery (`voice doctor`), and pluggable **Google Gemini Live** (API default), **xAI Grok Voice**, **OpenAI Realtime**, and **100% Local Smart Cascade** backends.
+- **Floating Audio-Reactive WGSL Shader Orb & Boomer Control HUD (`--overlay` / `vibebridge overlay`):** Draggable, frameless always-on-top desktop widget featuring a 60fps WGSL liquid-mirror plasma orb (Vulkan/Metal/DX12 via `wgpu`, plus zero-GPU vector fallback via `--no-shader` or in-UI toggle), floating 1-line Live Mirror toast pills, and a click/right-click/hover expandable Boomer Control Drawer with big-button parity for every TUI action (`Mute/Cut`, `Send Now`, `Stop Worker`, `Undo Garbanzo`, `Coach/Ghost/Direct`, inline `Allow/Deny`, hybrid quick-type, and a built-in `⚙ Setup` tab).
+- **Boomer-Proof Cross-Platform Installer & Onboarding (`vibebridge setup`):** 1-line SHA-256 verified installers for **Linux, macOS Apple Silicon, and Windows 11** + built-in TUI and visual GUI (`vibebridge setup --gui`) onboarding wizard that auto-detects **Antigravity (`agy`)** and sibling ACP harnesses, probes mic & GPU health, stores voice API keys (`chmod 0600`), safely wires Zed (`--wire-zed` with automatic `.bak` backup), and installs a native desktop launcher (`.desktop` on Linux, `.app` bundle on macOS, Start Menu shortcut on Windows via `--install-desktop`).
 - **Shareable Team Packs:** Ships 5 built-in TOML domain packs (`gamedev`, `web-vibe`, `tools-backend`, `shaders-vfx`, `rage-director`) and auto-merges repo-committed `.vibe/pack.toml` so friends inherit your project's slang and architecture guardrails instantly.
 
 ## Install
 
-### Option A — 1-Line Boomer Install (Linux x86_64, no Rust toolchain required)
+### Option A — 1-Line Boomer Install (No Rust Toolchain Required)
+
+**Linux (`x86_64`) & macOS (Apple Silicon `arm64`):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/buckster123/VibeBridge/main/scripts/install.sh | sh
 ```
 
-What it does (zero hidden `sudo`):
+**Windows 11 (`x64`, PowerShell — no Admin/UAC needed):**
+
+```powershell
+irm https://raw.githubusercontent.com/buckster123/VibeBridge/main/scripts/install.ps1 | iex
+```
+
+What the installer does (zero hidden `sudo` / Admin elevation):
 1. Downloads the latest prebuilt `vibebridge` binary from GitHub Releases and verifies its **SHA-256** checksum.
-2. Installs to `~/.local/bin/vibebridge` and checks your `PATH`, `git`, and PipeWire/ALSA tools.
+2. Installs into `~/.local/bin/vibebridge` (Linux/macOS) or `%LOCALAPPDATA%\VibeBridge\bin\vibebridge.exe` (Windows, auto-added to User `PATH`).
 3. Launches the guided **`vibebridge setup`** onboarding wizard (or run `vibebridge setup --gui` anytime for the visual floating Setup Drawer!).
 
 > [!NOTE]
-> Precompiled GitHub Releases currently ship for **Linux `x86_64`**. Native **macOS (Apple Silicon)** and **Windows 11** builds + CoreAudio/WASAPI audio + PowerShell installer are queued next in **v0.5 (Slice S9)**.
+> `v0.4.0` shipped as the Linux-first prebuilt release; prebuilt macOS Apple Silicon & Windows 11 release assets are built automatically by the 3-OS release pipeline starting with `v0.5.0`.
 
 ### Option B — Manual / Nerdy Step-by-Step Install (Build from Source)
 
@@ -222,7 +231,7 @@ vibebridge overlay
 
 | File | What's in it |
 |------|--------------|
-| [`docs/CHARTER.md`](docs/CHARTER.md) | Binding decisions (`D1`–`D12`), scope fence, build phases |
+| [`docs/CHARTER.md`](docs/CHARTER.md) | Binding decisions (`D1`–`D13`), scope fence, build phases |
 | [`docs/design.md`](docs/design.md) | Complete ACP wire, schema, pack, SQLite ledger & shadow-git contract |
 | [`docs/voice-design.md`](docs/voice-design.md) | Full-duplex S6 voice state machine, 4-lane voice engines & hardware doctor contract |
 | [`docs/overlay-design.md`](docs/overlay-design.md) | Floating S7 WGSL shader orb, 64-byte uniforms & Boomer Control HUD contract |
