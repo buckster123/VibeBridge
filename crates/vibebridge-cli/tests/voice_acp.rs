@@ -18,12 +18,13 @@ use tempfile::TempDir;
 use tokio::sync::{Notify, mpsc};
 use vibebridge_cli::proxy::VibeBridgeProxyConfig;
 use vibebridge_cli::voice_session::{
-    VoiceBridgeLoopConfig, VoiceControlKey, VoiceHudEvent, run_voice_bridge_loop,
-    spawn_acp_voice_bridge,
+    VoiceBridgeLoopConfig, VoiceControlKey, VoiceHudEvent, overlay_action_to_control_key,
+    run_voice_bridge_loop, spawn_acp_voice_bridge,
 };
 use vibebridge_core::config::ProxyMode;
 use vibebridge_core::ledger::Ledger;
 use vibebridge_core::transpiler::{CleanWorkOrder, MockBackend, SlangMapping};
+use vibebridge_overlay::{OverlayAction, OverlaySnapshot};
 use vibebridge_voice::duplex::EmphasisLevel;
 use vibebridge_voice::engine::{
     VoiceCommand, VoiceEvent, VoiceSessionHandle, VoiceToolAction, VoiceToolCall,
@@ -208,6 +209,9 @@ async fn cloud_voice_tool_calls_dispatch_barge_in_cancel_and_shadow_undo_end_to_
         auto_approve: true,
     };
 
+    let overlay_snap = Arc::new(Mutex::new(OverlaySnapshot::default()));
+    let overlay_for_loop = Arc::clone(&overlay_snap);
+
     let loop_task = tokio::spawn(async move {
         run_voice_bridge_loop(
             loop_cfg,
@@ -218,6 +222,7 @@ async fn cloud_voice_tool_calls_dispatch_barge_in_cancel_and_shadow_undo_end_to_
             ctrl_rx,
             hud_tx,
             None,
+            Some(overlay_for_loop),
         )
         .await
         .unwrap();
@@ -376,8 +381,32 @@ async fn cloud_voice_tool_calls_dispatch_barge_in_cancel_and_shadow_undo_end_to_
     assert_eq!(stats.introduced, 1);
     assert_eq!(stats.personal_slang_count, 1);
 
+    // Verify floating overlay snapshot received Live Mirror + barge-in/undo flash + GUI action toggles!
+    ctrl_tx
+        .send(overlay_action_to_control_key(OverlayAction::SetMode(
+            ProxyMode::Ghost,
+        )))
+        .await
+        .unwrap();
+    ctrl_tx
+        .send(overlay_action_to_control_key(
+            OverlayAction::ToggleHeadphones,
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let snap = overlay_snap.lock().unwrap();
+        assert!(snap.last_live_mirror.contains("coyote time"));
+        assert!(snap.mirror_revision >= 1);
+        assert!(snap.flash_revision >= 2);
+        assert_eq!(snap.mode, ProxyMode::Ghost);
+        assert!(snap.headphones);
+    }
+
     ctrl_tx.send(VoiceControlKey::Quit).await.unwrap();
     loop_task.await.unwrap();
+    assert!(overlay_snap.lock().unwrap().session_ended);
 }
 
 #[tokio::test]
@@ -430,6 +459,7 @@ async fn local_cascade_voice_prompt_routes_through_proxy_transpiler_and_speaks_l
             None,
             ctrl_rx,
             hud_tx,
+            None,
             None,
         )
         .await
@@ -525,6 +555,7 @@ async fn bare_laptop_echo_guard_silences_speaker_bleed_for_gemini_live() {
             None,
             ctrl_rx,
             hud_tx,
+            None,
             None,
         )
         .await

@@ -4,9 +4,14 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use vibebridge_cli::proxy::{VibeBridgeProxyConfig, run_proxy, run_wrap};
-use vibebridge_cli::voice_session::{VoiceStartOptions, run_voice_start};
+use vibebridge_cli::voice_session::{
+    VoiceOverlayBinding, VoiceStartOptions, run_overlay_mic_preview, run_voice_start,
+    run_voice_start_with_overlay,
+};
 use vibebridge_core::checkpoint::CheckpointManager;
 use vibebridge_core::config::{CheckpointPolicy, ProviderKind, ProxyMode, TranspilerConfig};
 use vibebridge_core::ledger::{Ledger, workspace_hash};
@@ -16,6 +21,7 @@ use vibebridge_core::transpiler::{
     ActiveVocabItem, TranspileDecision, TranspileInput, build_external_backend,
     render_worker_markdown,
 };
+use vibebridge_overlay::{OverlayAction, OverlayLaunchConfig, OverlaySnapshot, run_overlay_native};
 use vibebridge_voice::audio::{
     AudioBackendKind, list_audio_devices_report, select_healthy_capture_device,
 };
@@ -142,6 +148,27 @@ enum Command {
         #[command(subcommand)]
         action: VoiceAction,
     },
+    /// Launch the standalone floating audio-reactive WGSL orb & Boomer Control HUD hooked live to your mic.
+    Overlay {
+        /// Use the lightweight zero-GPU pure-egui vector orb instead of the 60fps WGSL shader.
+        #[arg(long)]
+        no_shader: bool,
+        /// Start with the Boomer Control Drawer expanded instead of compact orb mode.
+        #[arg(long)]
+        expanded: bool,
+        /// Auto-expand the drawer whenever your cursor hovers over the floating orb.
+        #[arg(long)]
+        hover_expand: bool,
+        /// Optional PipeWire target or ALSA device for microphone preview.
+        #[arg(long)]
+        capture_device: Option<String>,
+        /// RNNoise neural voice-dynamism probability gate (0.1..0.95, default 0.60).
+        #[arg(long, default_value_t = DEFAULT_VAD_PROB_THRESHOLD)]
+        vad_prob: f32,
+        /// Run pure visual preview without capturing from microphone.
+        #[arg(long)]
+        no_audio: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -194,6 +221,18 @@ enum VoiceAction {
         /// Auto-approve worker tool permission prompts hands-free (guarded by Shadow Git checkpoints).
         #[arg(long)]
         auto_approve: bool,
+        /// Launch the frameless always-on-top audio-reactive WGSL orb & Boomer Control HUD alongside voice!
+        #[arg(long)]
+        overlay: bool,
+        /// Use the zero-GPU pure-egui vector orb instead of the 60fps WGSL shader (with `--overlay`).
+        #[arg(long)]
+        no_shader: bool,
+        /// Start with the Boomer Control Drawer expanded (with `--overlay`).
+        #[arg(long)]
+        overlay_expanded: bool,
+        /// Auto-expand the Boomer Control Drawer on orb hover (with `--overlay`).
+        #[arg(long)]
+        overlay_hover: bool,
         /// Downstream ACP agent command and arguments (e.g. `-- agy acp --disable-telemetry`).
         #[arg(required = true, last = true)]
         agent_cmd: Vec<String>,
@@ -254,8 +293,7 @@ fn resolve_cwd(cwd: Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     init_stderr_tracing();
     let cli = Cli::parse();
 
@@ -277,7 +315,168 @@ async fn main() -> Result<()> {
         backend_override: None,
     };
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+
+    // Intercept OS-main-thread GUI commands BEFORE entering `rt.block_on` (`docs/overlay-design.md` §2)!
     match cli.command {
+        Command::Overlay {
+            no_shader,
+            expanded,
+            hover_expand,
+            capture_device,
+            vad_prob,
+            no_audio,
+        } => {
+            let snapshot = Arc::new(Mutex::new(OverlaySnapshot::default()));
+            let (action_tx, action_rx) = tokio::sync::mpsc::channel::<OverlayAction>(32);
+            let bg_snap = Arc::clone(&snapshot);
+            let bg_handle = rt.spawn(async move {
+                run_overlay_mic_preview(bg_snap, action_rx, capture_device, vad_prob, no_audio)
+                    .await
+            });
+
+            let gui_res = run_overlay_native(
+                snapshot,
+                action_tx.clone(),
+                OverlayLaunchConfig {
+                    shader_enabled: !no_shader,
+                    start_expanded: expanded,
+                    hover_expand,
+                    always_on_top: true,
+                    title: "VibeBridge Voice".into(),
+                },
+            );
+            let _ = action_tx.try_send(OverlayAction::Quit);
+            rt.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(2), bg_handle).await;
+            });
+            rt.shutdown_timeout(Duration::from_secs(2));
+            gui_res
+        }
+        Command::Voice {
+            config_dir,
+            action:
+                VoiceAction::Start {
+                    voice_backend,
+                    voice_model,
+                    voice,
+                    grace_ms,
+                    silence_tail_ms,
+                    vad_dbfs,
+                    vad_prob,
+                    capture_device,
+                    playback_device,
+                    cwd,
+                    create_cwd,
+                    no_audio,
+                    mute_tts,
+                    headphones,
+                    auto_approve,
+                    overlay: true,
+                    no_shader,
+                    overlay_expanded,
+                    overlay_hover,
+                    agent_cmd,
+                },
+        } => {
+            let root = resolve_or_create_workspace(cwd, create_cwd)?;
+            let opts = VoiceStartOptions {
+                config_dir,
+                cwd: root,
+                voice_backend,
+                voice_model,
+                voice_name: voice,
+                grace_ms,
+                silence_tail_ms,
+                vad_threshold_dbfs: vad_dbfs,
+                vad_prob_threshold: vad_prob,
+                capture_device,
+                playback_device,
+                no_audio,
+                mute_tts,
+                headphones,
+                auto_approve,
+                agent_cmd,
+            };
+
+            let snapshot = Arc::new(Mutex::new(OverlaySnapshot::default()));
+            let (action_tx, action_rx) = tokio::sync::mpsc::channel::<OverlayAction>(32);
+            let binding = VoiceOverlayBinding {
+                snapshot: Arc::clone(&snapshot),
+                action_rx,
+            };
+
+            let bg_handle = rt.spawn(async move {
+                run_voice_start_with_overlay(proxy_config, opts, Some(binding)).await
+            });
+
+            let gui_res = run_overlay_native(
+                snapshot,
+                action_tx.clone(),
+                OverlayLaunchConfig {
+                    shader_enabled: !no_shader,
+                    start_expanded: overlay_expanded,
+                    hover_expand: overlay_hover,
+                    always_on_top: true,
+                    title: "VibeBridge Voice".into(),
+                },
+            );
+
+            let _ = action_tx.try_send(OverlayAction::Quit);
+            let bg_res = rt.block_on(async {
+                match tokio::time::timeout(Duration::from_secs(4), bg_handle).await {
+                    Ok(Ok(inner)) => inner,
+                    Ok(Err(join_err)) => Err(anyhow::anyhow!("voice runtime panicked: {join_err}")),
+                    Err(_) => Ok(()),
+                }
+            });
+            rt.shutdown_timeout(Duration::from_secs(2));
+            bg_res?;
+            gui_res
+        }
+        other => rt.block_on(run_cli_async(
+            other,
+            cli.mode,
+            cli.packs,
+            cli.data_dir,
+            transpiler_cfg,
+            proxy_config,
+        )),
+    }
+}
+
+fn resolve_or_create_workspace(cwd: Option<PathBuf>, create_cwd: bool) -> Result<PathBuf> {
+    let root = resolve_cwd(cwd)?;
+    if !root.exists() {
+        if create_cwd {
+            std::fs::create_dir_all(&root).with_context(|| {
+                format!("failed to create workspace directory {}", root.display())
+            })?;
+        } else {
+            bail!(
+                "Workspace directory \"{}\" does not exist yet.\n\
+                 Run `mkdir -p \"{}\"` first, or pass `--create-cwd` to create it automatically.",
+                root.display(),
+                root.display()
+            );
+        }
+    }
+    Ok(root)
+}
+
+async fn run_cli_async(
+    command: Command,
+    cli_mode: ProxyMode,
+    cli_packs: Vec<String>,
+    cli_data_dir: Option<PathBuf>,
+    transpiler_cfg: TranspilerConfig,
+    proxy_config: VibeBridgeProxyConfig,
+) -> Result<()> {
+    match command {
+        Command::Overlay { .. } => unreachable!("handled on OS main thread"),
         Command::ListPacks => {
             let packs = load_builtin_packs()?;
             for (name, pack) in packs {
@@ -294,7 +493,7 @@ async fn main() -> Result<()> {
             run_voice_command(proxy_config, config_dir, action).await
         }
         Command::Vocab => {
-            let ledger = Ledger::open_in_dir(cli.data_dir.as_deref())?;
+            let ledger = Ledger::open_in_dir(cli_data_dir.as_deref())?;
             let stats = ledger.stats()?;
             println!(
                 "VibeBridge Mastery Ledger — Adopted: {} | Introduced: {} | Unseen: {} | Personal Slang: {}",
@@ -396,7 +595,7 @@ async fn main() -> Result<()> {
             let radar = scan_workspace(&root)?;
             let builtins = load_builtin_packs()?;
             let mut requested = radar.suggested_packs.clone();
-            for extra in &cli.packs {
+            for extra in &cli_packs {
                 if !requested.contains(extra) {
                     requested.push(extra.clone());
                 }
@@ -407,7 +606,7 @@ async fn main() -> Result<()> {
             let ledger = if no_ledger {
                 None
             } else {
-                Some(Ledger::open_in_dir(cli.data_dir.as_deref())?)
+                Some(Ledger::open_in_dir(cli_data_dir.as_deref())?)
             };
             let personal_slang = ledger
                 .as_ref()
@@ -443,7 +642,7 @@ async fn main() -> Result<()> {
             };
 
             let input = TranspileInput {
-                mode: cli.mode,
+                mode: cli_mode,
                 user_prompt: prompt,
                 repo_radar_xml: radar.render_xml(),
                 merged_pack: merged.clone(),
@@ -474,7 +673,7 @@ async fn main() -> Result<()> {
                     ..
                 } = decision
             {
-                if cli.mode == ProxyMode::Coach
+                if cli_mode == ProxyMode::Coach
                     && let Some(term) = surfaced_vocab_term
                 {
                     updated_vocab_record = l.record_surfaced_term(term, &primary_domain)?;
@@ -492,7 +691,7 @@ async fn main() -> Result<()> {
             println!(
                 "Provider: {} | Mode: {} | Packs: [{}]",
                 backend.name(),
-                cli.mode,
+                cli_mode,
                 merged.active_pack_names.join(", ")
             );
             if !newly_graduated.is_empty() {
@@ -578,23 +777,13 @@ async fn run_voice_command(
             mute_tts,
             headphones,
             auto_approve,
+            overlay: _,
+            no_shader: _,
+            overlay_expanded: _,
+            overlay_hover: _,
             agent_cmd,
         } => {
-            let root = resolve_cwd(cwd)?;
-            if !root.exists() {
-                if create_cwd {
-                    std::fs::create_dir_all(&root).with_context(|| {
-                        format!("failed to create workspace directory {}", root.display())
-                    })?;
-                } else {
-                    bail!(
-                        "Workspace directory \"{}\" does not exist yet.\n\
-                         Run `mkdir -p \"{}\"` first, or pass `--create-cwd` to create it automatically.",
-                        root.display(),
-                        root.display()
-                    );
-                }
-            }
+            let root = resolve_or_create_workspace(cwd, create_cwd)?;
             run_voice_start(
                 proxy_config,
                 VoiceStartOptions {

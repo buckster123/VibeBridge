@@ -31,6 +31,7 @@ use vibebridge_core::packs::{
 use vibebridge_core::radar::scan_workspace;
 use vibebridge_core::session::VIBEBRIDGE_MODE_CONFIG_ID;
 use vibebridge_core::transpiler::render_worker_markdown;
+use vibebridge_overlay::{OverlayAction, OverlaySnapshot};
 use vibebridge_voice::audio::{
     AudioBackendKind, InterruptibleSpeaker, MicCaptureStream, PLAYBACK_SAMPLE_RATE,
     select_healthy_capture_device,
@@ -356,6 +357,10 @@ pub enum VoiceControlKey {
     UndoCheckpoint,
     /// `[m]` — cycle VibeBridge mode (`coach` -> `ghost` -> `direct` -> `coach`).
     CycleMode,
+    /// Directly set VibeBridge mode (`coach` | `ghost` | `direct`) from the floating overlay drawer.
+    SetMode(ProxyMode),
+    /// Toggle bare-laptop echo-guard vs open headphones simultaneous talk-over live.
+    ToggleHeadphones,
     /// `[y]` — approve pending worker permission request.
     ApprovePermission,
     /// `[n]` — deny pending worker permission request.
@@ -411,7 +416,7 @@ struct PendingPermission {
 }
 
 /// Core testable full-duplex orchestration loop wiring `VoiceSessionHandle` <-> `AcpBridgeHandle`
-/// <-> optional PipeWire/ALSA mic & interruptible speaker <-> HUD / hotkeys.
+/// <-> optional PipeWire/ALSA mic & interruptible speaker <-> HUD / floating overlay / hotkeys.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_voice_bridge_loop(
     cfg: VoiceBridgeLoopConfig,
@@ -422,6 +427,7 @@ pub async fn run_voice_bridge_loop(
     mut control_rx: mpsc::Receiver<VoiceControlKey>,
     hud_tx: mpsc::UnboundedSender<VoiceHudEvent>,
     meter_state: Option<Arc<Mutex<LiveMeterState>>>,
+    overlay_state: Option<Arc<Mutex<OverlaySnapshot>>>,
 ) -> Result<()> {
     let checkpoint_mgr = CheckpointManager::init(&cfg.cwd).ok();
     let ledger = Ledger::open_in_dir(cfg.data_dir_override.as_deref())
@@ -430,6 +436,7 @@ pub async fn run_voice_bridge_loop(
     let ws_hash = workspace_hash(&cfg.cwd);
 
     let mut current_mode = cfg.initial_mode;
+    let mut headphones = cfg.headphones;
     let mut worker_busy = false;
     let mut mic_muted = false;
     let mut speaker_busy_until = Instant::now();
@@ -440,6 +447,13 @@ pub async fn run_voice_bridge_loop(
         DEFAULT_VAD_PROB_THRESHOLD
     });
     let mut coach_transcript_buf = String::new();
+
+    if let Some(ref ov) = overlay_state
+        && let Ok(mut snap) = ov.lock()
+    {
+        snap.mode = current_mode;
+        snap.headphones = headphones;
+    }
 
     loop {
         tokio::select! {
@@ -463,6 +477,30 @@ pub async fn run_voice_bridge_loop(
                     st.worker_busy = worker_busy;
                     st.mode = current_mode;
                 }
+                if let Some(ref ov) = overlay_state
+                    && let Ok(mut snap) = ov.lock()
+                {
+                    snap.mic_muted = mic_muted;
+                    snap.headphones = headphones;
+                    snap.worker_busy = worker_busy;
+                    snap.speaker_active = speaker_active;
+                    snap.mode = current_mode;
+                    if !speaker_active {
+                        snap.decay_coach_envelope();
+                    }
+                    if !mic_muted && (!speaker_active || headphones) {
+                        snap.ingest_mic_audio(
+                            &filtered.denoised_pcm16,
+                            filtered.denoised_dbfs,
+                            filtered.vad_prob,
+                            filtered.voice_active,
+                        );
+                    } else {
+                        snap.mic_dbfs = if mic_muted { -96.0 } else { filtered.denoised_dbfs };
+                        snap.vad_prob = 0.0;
+                        snap.recompute_phase(false);
+                    }
+                }
                 if mic_muted {
                     continue;
                 }
@@ -471,7 +509,7 @@ pub async fn run_voice_bridge_loop(
                 // prevent speaker bleed from looping back into Gemini Live / Grok / Local VAD and causing
                 // infinite self-interruptions! Pass `--headphones` to open full simultaneous talk-over,
                 // or press `[Space]` at any moment for instant `<20ms` barge-in.
-                if !cfg.headphones && speaker_active {
+                if !headphones && speaker_active {
                     voice_filter.reset_gate();
                     if voice.backend != VoiceBackendKind::LocalCascade {
                         // Stream clean digital silence so cloud WebSocket timing stays steady without bleed.
@@ -491,15 +529,15 @@ pub async fn run_voice_bridge_loop(
                     .try_send(VoiceCommand::AudioChunkPcm16(filtered.gated_pcm16));
             }
 
-            // 2. Voice Engine events -> Speaker, HUD, and ACP Worker
+            // 2. Voice Engine events -> Speaker, HUD, Floating Overlay, and ACP Worker
             maybe_ev = voice.event_rx.recv() => {
                 let Some(ev) = maybe_ev else {
-                    let _ = hud_tx.send(VoiceHudEvent::Status("Voice engine closed.".into()));
+                    emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status("Voice engine closed.".into()));
                     break;
                 };
                 match ev {
                     VoiceEvent::Connected { summary, .. } => {
-                        let _ = hud_tx.send(VoiceHudEvent::Banner(summary));
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Banner(summary));
                     }
                     VoiceEvent::AudioOutPcm24k(pcm24k) => {
                         if !cfg.mute_tts {
@@ -510,10 +548,15 @@ pub async fn run_voice_bridge_loop(
                             let now = Instant::now();
                             let base = speaker_busy_until.max(now);
                             speaker_busy_until = base + Duration::from_millis(dur_ms + 400);
+                            if let Some(ref ov) = overlay_state
+                                && let Ok(mut snap) = ov.lock()
+                            {
+                                snap.ingest_coach_audio(&pcm24k);
+                            }
                             if let Some(ref mut spk) = speaker
                                 && let Err(err) = spk.write_pcm(&pcm24k).await
                             {
-                                let _ = hud_tx.send(VoiceHudEvent::Error(format!(
+                                emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Error(format!(
                                     "speaker write failed: {err}"
                                 )));
                             }
@@ -525,15 +568,15 @@ pub async fn run_voice_bridge_loop(
                         if let Some(ref mut spk) = speaker {
                             spk.flush().await;
                         }
-                        let _ = hud_tx.send(VoiceHudEvent::PlaybackFlushed { reason });
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::PlaybackFlushed { reason });
                     }
                     VoiceEvent::UserTranscript { text, is_final } => {
-                        let _ = hud_tx.send(VoiceHudEvent::UserSpoke { text, is_final });
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::UserSpoke { text, is_final });
                     }
                     VoiceEvent::CoachTranscript { text, is_final } => {
                         if is_final {
                             coach_transcript_buf.clear();
-                            let _ = hud_tx.send(VoiceHudEvent::CoachSpoke { text, is_final: true });
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::CoachSpoke { text, is_final: true });
                         } else {
                             if !coach_transcript_buf.is_empty()
                                 && !coach_transcript_buf.ends_with(' ')
@@ -550,7 +593,7 @@ pub async fn run_voice_bridge_loop(
                         {
                             st.staging_ms = remaining_ms;
                         }
-                        let _ = hud_tx.send(VoiceHudEvent::StagingCountdown {
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::StagingCountdown {
                             text: buffered_text,
                             remaining_ms,
                         });
@@ -565,12 +608,12 @@ pub async fn run_voice_bridge_loop(
                             && let Some(ref mgr) = checkpoint_mgr
                             && let Ok(Some(snap)) = mgr.restore_latest()
                         {
-                            let _ = hud_tx.send(VoiceHudEvent::ShadowUndo {
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::ShadowUndo {
                                 summary: format!("Rolled back checkpoint {} before new turn", snap.id),
                             });
                         }
                         worker_busy = true;
-                        let _ = hud_tx.send(VoiceHudEvent::DispatchedToWorker(prompt.clone()));
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::DispatchedToWorker(prompt.clone()));
                         let _ = acp.cmd_tx.send(AcpBridgeCommand::SendPrompt { text: prompt }).await;
                     }
                     VoiceEvent::ToolCall(tc) => {
@@ -585,6 +628,7 @@ pub async fn run_voice_bridge_loop(
                             &mut worker_busy,
                             &mut pending_perm,
                             &hud_tx,
+                            overlay_state.as_ref(),
                         )
                         .await;
                         let _ = voice.cmd_tx.send(VoiceCommand::ToolResponse(res)).await;
@@ -593,35 +637,55 @@ pub async fn run_voice_bridge_loop(
                         let spoken = coach_transcript_buf.trim().to_string();
                         coach_transcript_buf.clear();
                         if !spoken.is_empty() {
-                            let _ = hud_tx.send(VoiceHudEvent::CoachSpoke {
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::CoachSpoke {
                                 text: spoken,
                                 is_final: true,
                             });
                         }
                     }
                     VoiceEvent::Status(msg) => {
-                        let _ = hud_tx.send(VoiceHudEvent::Status(msg));
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status(msg));
                     }
                     VoiceEvent::Error(err) => {
-                        let _ = hud_tx.send(VoiceHudEvent::Error(err));
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Error(err));
                     }
                 }
             }
 
-            // 3. ACP Worker & VibeBridgeProxy events -> HUD + Voice Engine feedback
+            // 3. ACP Worker & VibeBridgeProxy events -> HUD + Overlay + Voice Engine feedback
             maybe_acp = acp.ev_rx.recv() => {
                 let Some(acp_ev) = maybe_acp else {
-                    let _ = hud_tx.send(VoiceHudEvent::Status("ACP worker bridge closed.".into()));
+                    emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status("ACP worker bridge closed.".into()));
                     break;
                 };
                 match acp_ev {
                     AcpBridgeEvent::Notice(msg) => {
-                        let _ = hud_tx.send(VoiceHudEvent::LiveMirror(msg.clone()));
-                        // In Local Cascade mode, speak the concise Live Mirror aloud via Kokoro/espeak!
-                        if voice.backend == VoiceBackendKind::LocalCascade && !cfg.mute_tts {
-                            let spoken = msg.trim_start_matches("🪞 ").trim().to_string();
-                            if !spoken.is_empty() {
-                                let _ = voice.cmd_tx.send(VoiceCommand::SpeakText(spoken)).await;
+                        let cleaned = msg.trim_start_matches("🪞 ").trim();
+                        let is_system_notice = cleaned.starts_with("VibeBridge ")
+                            || cleaned.starts_with("One-shot ")
+                            || cleaned.starts_with("Mode switched")
+                            || cleaned.starts_with("Direct bypass");
+                        if is_system_notice {
+                            emit_hud(
+                                &hud_tx,
+                                overlay_state.as_ref(),
+                                VoiceHudEvent::Status(cleaned.to_string()),
+                            );
+                        } else {
+                            emit_hud(
+                                &hud_tx,
+                                overlay_state.as_ref(),
+                                VoiceHudEvent::LiveMirror(msg.clone()),
+                            );
+                            // In Local Cascade mode, speak the concise Live Mirror aloud via Kokoro/espeak!
+                            if voice.backend == VoiceBackendKind::LocalCascade
+                                && !cfg.mute_tts
+                                && !cleaned.is_empty()
+                            {
+                                let _ = voice
+                                    .cmd_tx
+                                    .send(VoiceCommand::SpeakText(cleaned.to_string()))
+                                    .await;
                             }
                         }
                     }
@@ -629,7 +693,7 @@ pub async fn run_voice_bridge_loop(
                         let _ = hud_tx.send(VoiceHudEvent::WorkerText(text));
                     }
                     AcpBridgeEvent::WorkerTool(title) => {
-                        let _ = hud_tx.send(VoiceHudEvent::WorkerTool(title));
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::WorkerTool(title));
                     }
                     AcpBridgeEvent::TurnFinished { stop_reason, error } => {
                         worker_busy = false;
@@ -638,7 +702,7 @@ pub async fn run_voice_bridge_loop(
                         } else {
                             format!("Worker finished ({stop_reason:?}).")
                         };
-                        let _ = hud_tx.send(VoiceHudEvent::WorkerFinished {
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::WorkerFinished {
                             stop_reason: format!("{stop_reason:?}"),
                         });
                         let _ = voice
@@ -663,11 +727,11 @@ pub async fn run_voice_bridge_loop(
                                     SelectedPermissionOutcome::new(opt_id),
                                 ),
                             ));
-                            let _ = hud_tx.send(VoiceHudEvent::Status(format!(
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status(format!(
                                 "Auto-approved worker tool: {title} (Shadow Git guard active)"
                             )));
                         } else {
-                            let _ = hud_tx.send(VoiceHudEvent::PermissionPrompt {
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::PermissionPrompt {
                                 title: title.clone(),
                             });
                             pending_perm = Some(PendingPermission {
@@ -679,7 +743,7 @@ pub async fn run_voice_bridge_loop(
                         }
                     }
                     AcpBridgeEvent::Disconnected(reason) => {
-                        let _ = hud_tx.send(VoiceHudEvent::Error(format!(
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Error(format!(
                             "ACP session disconnected: {reason}"
                         )));
                         break;
@@ -687,7 +751,7 @@ pub async fn run_voice_bridge_loop(
                 }
             }
 
-            // 4. Interactive keyboard / test controls
+            // 4. Interactive keyboard / floating overlay / test controls
             maybe_key = control_rx.recv() => {
                 let Some(key) = maybe_key else { break };
                 match key {
@@ -699,12 +763,17 @@ pub async fn run_voice_bridge_loop(
                                 spk.flush().await;
                             }
                             let _ = voice.cmd_tx.send(VoiceCommand::Interrupt).await;
-                            let _ = hud_tx.send(VoiceHudEvent::PlaybackFlushed {
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::PlaybackFlushed {
                                 reason: "Spacebar manual barge-in".into(),
                             });
                         } else {
                             mic_muted = !mic_muted;
-                            let _ = hud_tx.send(VoiceHudEvent::Status(if mic_muted {
+                            if let Some(ref ov) = overlay_state
+                                && let Ok(mut snap) = ov.lock()
+                            {
+                                snap.mic_muted = mic_muted;
+                            }
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status(if mic_muted {
                                 "Microphone MUTED (press [Space] to unmute or [t] to type).".into()
                             } else {
                                 "Microphone LIVE — listening!".into()
@@ -723,11 +792,16 @@ pub async fn run_voice_bridge_loop(
                             let _ = perm.reply_tx.send(RequestPermissionResponse::new(
                                 RequestPermissionOutcome::Cancelled,
                             ));
+                            if let Some(ref ov) = overlay_state
+                                && let Ok(mut snap) = ov.lock()
+                            {
+                                snap.pending_permission = None;
+                            }
                         }
                         let _ = voice.cmd_tx.send(VoiceCommand::Interrupt).await;
                         if worker_busy {
                             let _ = acp.cmd_tx.send(AcpBridgeCommand::CancelActiveTurn).await;
-                            let _ = hud_tx.send(VoiceHudEvent::BargeInCancelled {
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::BargeInCancelled {
                                 reason: "Esc manual worker cancel".into(),
                             });
                         }
@@ -736,7 +810,7 @@ pub async fn run_voice_bridge_loop(
                         if let Some(ref mgr) = checkpoint_mgr {
                             match mgr.restore_latest() {
                                 Ok(Some(snap)) => {
-                                    let _ = hud_tx.send(VoiceHudEvent::ShadowUndo {
+                                    emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::ShadowUndo {
                                         summary: format!(
                                             "Restored shadow checkpoint {} ({}) — \"{}\"",
                                             snap.id,
@@ -746,12 +820,12 @@ pub async fn run_voice_bridge_loop(
                                     });
                                 }
                                 Ok(None) => {
-                                    let _ = hud_tx.send(VoiceHudEvent::Status(
+                                    emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status(
                                         "No Shadow Git checkpoints available to undo yet.".into(),
                                     ));
                                 }
                                 Err(err) => {
-                                    let _ = hud_tx.send(VoiceHudEvent::Error(format!(
+                                    emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Error(format!(
                                         "Shadow Git undo failed: {err}"
                                     )));
                                 }
@@ -765,7 +839,25 @@ pub async fn run_voice_bridge_loop(
                             ProxyMode::Direct => ProxyMode::Coach,
                         };
                         let _ = acp.cmd_tx.send(AcpBridgeCommand::SwitchMode(current_mode)).await;
-                        let _ = hud_tx.send(VoiceHudEvent::ModeChanged(current_mode));
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::ModeChanged(current_mode));
+                    }
+                    VoiceControlKey::SetMode(mode) => {
+                        current_mode = mode;
+                        let _ = acp.cmd_tx.send(AcpBridgeCommand::SwitchMode(current_mode)).await;
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::ModeChanged(current_mode));
+                    }
+                    VoiceControlKey::ToggleHeadphones => {
+                        headphones = !headphones;
+                        if let Some(ref ov) = overlay_state
+                            && let Ok(mut snap) = ov.lock()
+                        {
+                            snap.headphones = headphones;
+                        }
+                        emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status(if headphones {
+                            "Audio mode: Headphones (open simultaneous talk-over barge-in).".into()
+                        } else {
+                            "Audio mode: Speakers (bare-laptop echo-guard active).".into()
+                        }));
                     }
                     VoiceControlKey::ApprovePermission => {
                         if let Some(perm) = pending_perm.take() {
@@ -776,7 +868,12 @@ pub async fn run_voice_bridge_loop(
                                 None => RequestPermissionOutcome::Cancelled,
                             };
                             let _ = perm.reply_tx.send(RequestPermissionResponse::new(outcome));
-                            let _ = hud_tx.send(VoiceHudEvent::Status(format!(
+                            if let Some(ref ov) = overlay_state
+                                && let Ok(mut snap) = ov.lock()
+                            {
+                                snap.pending_permission = None;
+                            }
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status(format!(
                                 "Approved worker tool: {}",
                                 perm.title
                             )));
@@ -791,7 +888,12 @@ pub async fn run_voice_bridge_loop(
                                 None => RequestPermissionOutcome::Cancelled,
                             };
                             let _ = perm.reply_tx.send(RequestPermissionResponse::new(outcome));
-                            let _ = hud_tx.send(VoiceHudEvent::Status(format!(
+                            if let Some(ref ov) = overlay_state
+                                && let Ok(mut snap) = ov.lock()
+                            {
+                                snap.pending_permission = None;
+                            }
+                            emit_hud(&hud_tx, overlay_state.as_ref(), VoiceHudEvent::Status(format!(
                                 "Denied worker tool: {}",
                                 perm.title
                             )));
@@ -814,9 +916,107 @@ pub async fn run_voice_bridge_loop(
     if let Some(ref mut spk) = speaker {
         spk.flush().await;
     }
+    if let Some(ref ov) = overlay_state
+        && let Ok(mut snap) = ov.lock()
+    {
+        snap.session_ended = true;
+    }
     let _ = voice.cmd_tx.send(VoiceCommand::Shutdown).await;
     let _ = acp.cmd_tx.send(AcpBridgeCommand::Shutdown).await;
     Ok(())
+}
+
+fn emit_hud(
+    hud_tx: &mpsc::UnboundedSender<VoiceHudEvent>,
+    overlay: Option<&Arc<Mutex<OverlaySnapshot>>>,
+    ev: VoiceHudEvent,
+) {
+    if let Some(ov) = overlay
+        && let Ok(mut snap) = ov.lock()
+    {
+        apply_hud_event_to_overlay(&mut snap, &ev);
+    }
+    let _ = hud_tx.send(ev);
+}
+
+fn apply_hud_event_to_overlay(snap: &mut OverlaySnapshot, ev: &VoiceHudEvent) {
+    match ev {
+        VoiceHudEvent::Banner(s) => {
+            snap.status_line = s.clone();
+            snap.push_log(s.clone());
+        }
+        VoiceHudEvent::LiveMirror(s) => {
+            snap.last_live_mirror = s.trim_start_matches("🪞 ").trim().to_string();
+            snap.mirror_revision = snap.mirror_revision.wrapping_add(1);
+            snap.push_log(format!("🪞 {}", snap.last_live_mirror));
+        }
+        VoiceHudEvent::UserSpoke { text, .. } => {
+            snap.last_user_text = text.clone();
+        }
+        VoiceHudEvent::CoachSpoke { text, .. } => {
+            snap.last_coach_text = text.clone();
+        }
+        VoiceHudEvent::StagingCountdown { text, remaining_ms } => {
+            snap.staging_text = Some(text.clone());
+            snap.staging_remaining_ms = *remaining_ms;
+            snap.recompute_phase(false);
+        }
+        VoiceHudEvent::DispatchedToWorker(obj) => {
+            snap.staging_text = None;
+            snap.staging_remaining_ms = 0;
+            snap.worker_busy = true;
+            snap.status_line = format!("Dispatched: {obj}");
+            snap.recompute_phase(false);
+        }
+        VoiceHudEvent::WorkerText(_) => {}
+        VoiceHudEvent::WorkerTool(title) => {
+            snap.last_worker_tool = title.clone();
+            snap.push_log(format!("⚙️ {title}"));
+        }
+        VoiceHudEvent::WorkerFinished { stop_reason } => {
+            snap.worker_busy = false;
+            snap.pending_permission = None;
+            snap.status_line = format!("Worker finished ({stop_reason}).");
+            snap.recompute_phase(false);
+        }
+        VoiceHudEvent::BargeInCancelled { reason } => {
+            snap.staging_text = None;
+            snap.staging_remaining_ms = 0;
+            snap.flash_revision = snap.flash_revision.wrapping_add(1);
+            snap.status_line = format!("Barge-in cancel: {reason}");
+            snap.push_log(format!("⚡ Cancel: {reason}"));
+        }
+        VoiceHudEvent::PlaybackFlushed { reason } => {
+            snap.speaker_active = false;
+            snap.coach_rms_smooth = 0.0;
+            snap.flash_revision = snap.flash_revision.wrapping_add(1);
+            snap.status_line = format!("Cut playback: {reason}");
+            snap.recompute_phase(false);
+        }
+        VoiceHudEvent::ShadowUndo { summary } => {
+            snap.flash_revision = snap.flash_revision.wrapping_add(1);
+            snap.status_line = summary.clone();
+            snap.push_log(format!("⏪ {summary}"));
+        }
+        VoiceHudEvent::ModeChanged(mode) => {
+            snap.mode = *mode;
+            snap.status_line = format!("Mode -> {mode}");
+        }
+        VoiceHudEvent::SlangPromoted { phrase } => {
+            snap.status_line = format!("Saved \"{phrase}\" -> .vibe/pack.toml");
+            snap.push_log(format!("📦 Promoted \"{phrase}\""));
+        }
+        VoiceHudEvent::PermissionPrompt { title } => {
+            snap.pending_permission = Some(title.clone());
+        }
+        VoiceHudEvent::Status(msg) => {
+            snap.status_line = msg.clone();
+        }
+        VoiceHudEvent::Error(err) => {
+            snap.status_line = format!("Error: {err}");
+            snap.push_log(format!("⚠️ {err}"));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,6 +1031,7 @@ async fn handle_voice_tool_call(
     worker_busy: &mut bool,
     pending_perm: &mut Option<PendingPermission>,
     hud_tx: &mpsc::UnboundedSender<VoiceHudEvent>,
+    overlay: Option<&Arc<Mutex<OverlaySnapshot>>>,
 ) -> VoiceToolResult {
     let call_id = tc.call_id;
     let tool_name = tc.tool_name;
@@ -848,9 +1049,16 @@ async fn handle_voice_tool_call(
                 && let Some(mgr) = checkpoint_mgr
                 && let Ok(Some(snap)) = mgr.restore_latest()
             {
-                let _ = hud_tx.send(VoiceHudEvent::ShadowUndo {
-                    summary: format!("Rolled back {} before applying revised work order", snap.id),
-                });
+                emit_hud(
+                    hud_tx,
+                    overlay,
+                    VoiceHudEvent::ShadowUndo {
+                        summary: format!(
+                            "Rolled back {} before applying revised work order",
+                            snap.id
+                        ),
+                    },
+                );
             }
 
             if (take_safety_checkpoint || *current_mode == ProxyMode::Coach)
@@ -877,16 +1085,22 @@ async fn handle_voice_tool_call(
                 }
             }
 
-            let _ = hud_tx.send(VoiceHudEvent::LiveMirror(format!("🪞 {live_mirror}")));
+            emit_hud(
+                hud_tx,
+                overlay,
+                VoiceHudEvent::LiveMirror(format!("🪞 {live_mirror}")),
+            );
 
             // Use one-shot `/direct` through VibeBridgeProxy so the worker receives the clean
             // markdown WorkOrder directly with ZERO double-transpilation!
             let rendered = render_worker_markdown(&work_order);
             let direct_payload = format!("/direct {rendered}");
             *worker_busy = true;
-            let _ = hud_tx.send(VoiceHudEvent::DispatchedToWorker(
-                work_order.objective.clone(),
-            ));
+            emit_hud(
+                hud_tx,
+                overlay,
+                VoiceHudEvent::DispatchedToWorker(work_order.objective.clone()),
+            );
 
             match acp_tx
                 .send(AcpBridgeCommand::SendPrompt {
@@ -916,11 +1130,20 @@ async fn handle_voice_tool_call(
                 let _ = perm.reply_tx.send(RequestPermissionResponse::new(
                     RequestPermissionOutcome::Cancelled,
                 ));
+                if let Some(ov) = overlay
+                    && let Ok(mut snap) = ov.lock()
+                {
+                    snap.pending_permission = None;
+                }
             }
             let _ = acp_tx.send(AcpBridgeCommand::CancelActiveTurn).await;
-            let _ = hud_tx.send(VoiceHudEvent::BargeInCancelled {
-                reason: reason.clone(),
-            });
+            emit_hud(
+                hud_tx,
+                overlay,
+                VoiceHudEvent::BargeInCancelled {
+                    reason: reason.clone(),
+                },
+            );
             VoiceToolResult {
                 call_id,
                 tool_name,
@@ -937,9 +1160,13 @@ async fn handle_voice_tool_call(
                             snap.id,
                             &snap.commit_sha[..snap.commit_sha.len().min(8)]
                         );
-                        let _ = hud_tx.send(VoiceHudEvent::ShadowUndo {
-                            summary: summary.clone(),
-                        });
+                        emit_hud(
+                            hud_tx,
+                            overlay,
+                            VoiceHudEvent::ShadowUndo {
+                                summary: summary.clone(),
+                            },
+                        );
                         VoiceToolResult {
                             call_id,
                             tool_name,
@@ -972,7 +1199,7 @@ async fn handle_voice_tool_call(
         VoiceToolAction::SwitchMode { mode } => {
             *current_mode = mode;
             let _ = acp_tx.send(AcpBridgeCommand::SwitchMode(mode)).await;
-            let _ = hud_tx.send(VoiceHudEvent::ModeChanged(mode));
+            emit_hud(hud_tx, overlay, VoiceHudEvent::ModeChanged(mode));
             VoiceToolResult {
                 call_id,
                 tool_name,
@@ -985,9 +1212,13 @@ async fn handle_voice_tool_call(
             technical_spec,
         } => match promote_slang_to_repo_pack(&cfg.cwd, &phrase, &technical_spec) {
             Ok(path) => {
-                let _ = hud_tx.send(VoiceHudEvent::SlangPromoted {
-                    phrase: phrase.clone(),
-                });
+                emit_hud(
+                    hud_tx,
+                    overlay,
+                    VoiceHudEvent::SlangPromoted {
+                        phrase: phrase.clone(),
+                    },
+                );
                 VoiceToolResult {
                     call_id,
                     tool_name,
@@ -1040,15 +1271,66 @@ impl Default for LiveMeterState {
     }
 }
 
-/// Full interactive CLI runner for `vibebridge voice start -- <agent-cmd> [args...]`.
+/// Channel + shared snapshot binding the OS main-thread floating overlay to `run_voice_start_with_overlay`.
+pub struct VoiceOverlayBinding {
+    pub snapshot: Arc<Mutex<OverlaySnapshot>>,
+    pub action_rx: mpsc::Receiver<OverlayAction>,
+}
+
+/// Converts a GUI overlay button action into the unified `VoiceControlKey` pipeline (1:1 parity!).
+#[must_use]
+pub fn overlay_action_to_control_key(action: OverlayAction) -> VoiceControlKey {
+    match action {
+        OverlayAction::SpaceInterruptOrMute => VoiceControlKey::SpaceInterruptOrMute,
+        OverlayAction::EnterDispatchNow => VoiceControlKey::EnterDispatchNow,
+        OverlayAction::EscCancelAll => VoiceControlKey::EscCancelAll,
+        OverlayAction::UndoCheckpoint => VoiceControlKey::UndoCheckpoint,
+        OverlayAction::SetMode(mode) => VoiceControlKey::SetMode(mode),
+        OverlayAction::CycleMode => VoiceControlKey::CycleMode,
+        OverlayAction::ApprovePermission => VoiceControlKey::ApprovePermission,
+        OverlayAction::DenyPermission => VoiceControlKey::DenyPermission,
+        OverlayAction::TypedPrompt(text) => VoiceControlKey::TypedPrompt(text),
+        OverlayAction::ToggleHeadphones => VoiceControlKey::ToggleHeadphones,
+        OverlayAction::Quit => VoiceControlKey::Quit,
+    }
+}
+
+/// Full interactive CLI runner for `vibebridge voice start -- <agent-cmd> [args...]` (TUI only).
 pub async fn run_voice_start(
     proxy_config: VibeBridgeProxyConfig,
     opts: VoiceStartOptions,
+) -> Result<()> {
+    run_voice_start_with_overlay(proxy_config, opts, None).await
+}
+
+/// Full interactive runner supporting both terminal HUD AND live floating WGSL shader overlay!
+pub async fn run_voice_start_with_overlay(
+    proxy_config: VibeBridgeProxyConfig,
+    opts: VoiceStartOptions,
+    overlay_binding: Option<VoiceOverlayBinding>,
 ) -> Result<()> {
     if opts.agent_cmd.is_empty() {
         bail!("missing downstream ACP agent command (pass e.g. `-- agy acp --disable-telemetry`)");
     }
 
+    let overlay_snapshot = overlay_binding.as_ref().map(|b| Arc::clone(&b.snapshot));
+
+    let res = run_voice_start_inner(proxy_config, opts, overlay_binding).await;
+    if let Err(ref err) = res
+        && let Some(ref ov) = overlay_snapshot
+        && let Ok(mut snap) = ov.lock()
+    {
+        snap.status_line = format!("Startup error: {err}");
+        snap.session_ended = true;
+    }
+    res
+}
+
+async fn run_voice_start_inner(
+    proxy_config: VibeBridgeProxyConfig,
+    opts: VoiceStartOptions,
+    overlay_binding: Option<VoiceOverlayBinding>,
+) -> Result<()> {
     // 1. Probe hardware + credentials to select the best voice lane honestly.
     let profile = HardwareProfile::probe();
     let keys = VoiceKeyStore::load(opts.config_dir.as_deref())?;
@@ -1082,6 +1364,23 @@ pub async fn run_voice_start(
         .iter()
         .map(|v| v.term.clone())
         .collect();
+
+    if let Some(ref binding) = overlay_binding
+        && let Ok(mut snap) = binding.snapshot.lock()
+    {
+        snap.lane_label = selected_backend.label().to_string();
+        snap.worker_label = opts.agent_cmd.join(" ");
+        snap.workspace_label = opts.cwd.display().to_string();
+        snap.packs = merged.active_pack_names.clone();
+        snap.mode = proxy_config.default_mode;
+        snap.staging_total_ms = opts.grace_ms;
+        snap.headphones = opts.headphones;
+        snap.status_line = format!(
+            "Connecting {} + {}...",
+            selected_backend.as_str(),
+            snap.worker_label
+        );
+    }
 
     let system_instruction = build_voice_coach_instruction(
         &radar.render_xml(),
@@ -1167,7 +1466,7 @@ pub async fn run_voice_start(
     println!("              [u] Shadow Undo | [m] Mode | [y/n] Allow/Deny | [t] Type | [q] Quit");
     println!("────────────────────────────────────────────────────────────────────────");
 
-    // 6. Spawn terminal HUD printer + interactive raw-key reader + Ctrl-C listener.
+    // 6. Spawn terminal HUD printer + interactive raw-key reader + floating overlay action bridge + Ctrl-C listener.
     let (hud_tx, mut hud_rx) = mpsc::unbounded_channel::<VoiceHudEvent>();
     let meter_state = Arc::new(Mutex::new(LiveMeterState {
         mode: initial_mode,
@@ -1217,6 +1516,24 @@ pub async fn run_voice_start(
 
     let (control_tx, control_rx) = mpsc::channel::<VoiceControlKey>(32);
 
+    // Bridge floating overlay button clicks -> VoiceControlKey channel!
+    let overlay_snapshot = if let Some(binding) = overlay_binding {
+        let mut action_rx = binding.action_rx;
+        let ctrl_from_overlay = control_tx.clone();
+        tokio::spawn(async move {
+            while let Some(action) = action_rx.recv().await {
+                let key = overlay_action_to_control_key(action);
+                let is_quit = matches!(key, VoiceControlKey::Quit);
+                if ctrl_from_overlay.send(key).await.is_err() || is_quit {
+                    break;
+                }
+            }
+        });
+        Some(binding.snapshot)
+    } else {
+        None
+    };
+
     // Ctrl-C clean exit handler
     let ctrlc_tx = control_tx.clone();
     tokio::spawn(async move {
@@ -1249,6 +1566,7 @@ pub async fn run_voice_start(
         control_rx,
         hud_tx,
         Some(meter_state),
+        overlay_snapshot,
     )
     .await;
 
@@ -1256,6 +1574,157 @@ pub async fn run_voice_start(
     let _ = hud_task.await;
     println!("\n🪞 VibeBridge Voice session ended cleanly.");
     result
+}
+
+/// Standalone live-mic preview driver for `vibebridge overlay` (no ACP worker or cloud key needed!).
+///
+/// Auto-heals PipeWire DC-railed mics, runs RNNoise neural VAD, feeds 4-band audio energy directly
+/// into the 60fps WGSL shader orb, and lets users test all Boomer Drawer controls locally.
+pub async fn run_overlay_mic_preview(
+    snapshot: Arc<Mutex<OverlaySnapshot>>,
+    mut action_rx: mpsc::Receiver<OverlayAction>,
+    capture_device: Option<String>,
+    vad_prob: f32,
+    no_audio: bool,
+) -> Result<()> {
+    let mut mic_rx: Option<mpsc::Receiver<Vec<u8>>> = None;
+    let mut mic_note = String::from("Preview mode — speak to watch the 60fps WGSL orb react!");
+
+    if !no_audio {
+        match AudioBackendKind::detect() {
+            Ok(audio_kind) => {
+                let sel =
+                    select_healthy_capture_device(audio_kind, capture_device.as_deref()).await;
+                if let Some(note) = sel.notice {
+                    mic_note = note;
+                }
+                match MicCaptureStream::start(audio_kind, sel.device.as_deref()) {
+                    Ok(mut mic) => {
+                        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                        tokio::spawn(async move {
+                            while let Some(frame) = mic.rx.recv().await {
+                                if tx.send(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            mic.stop().await;
+                        });
+                        mic_rx = Some(rx);
+                    }
+                    Err(err) => {
+                        mic_note =
+                            format!("Mic capture unavailable ({err}); visual preview active.");
+                    }
+                }
+            }
+            Err(err) => {
+                mic_note = format!("Audio backend unavailable ({err}); visual preview active.");
+            }
+        }
+    }
+
+    if let Ok(mut snap) = snapshot.lock() {
+        snap.lane_label = "Live Mic Preview (RNNoise + WGSL)".into();
+        snap.worker_label =
+            "No ACP worker attached (run `voice start --overlay -- agy acp`)".into();
+        snap.status_line = mic_note;
+    }
+
+    let mut filter = NeuralVoiceFilter::new(vad_prob);
+    let mut mic_muted = false;
+    let mut mode = ProxyMode::Coach;
+    let mut headphones = false;
+
+    loop {
+        tokio::select! {
+            maybe_pcm = recv_opt_mic(&mut mic_rx) => {
+                let Some(pcm) = maybe_pcm else {
+                    mic_rx = None;
+                    continue;
+                };
+                let filtered = filter.process_pcm16_16k(&pcm);
+                if let Ok(mut snap) = snapshot.lock() {
+                    snap.mic_muted = mic_muted;
+                    snap.mode = mode;
+                    snap.headphones = headphones;
+                    if !mic_muted {
+                        snap.ingest_mic_audio(
+                            &filtered.denoised_pcm16,
+                            filtered.denoised_dbfs,
+                            filtered.vad_prob,
+                            filtered.voice_active,
+                        );
+                    } else {
+                        snap.mic_dbfs = -96.0;
+                        snap.vad_prob = 0.0;
+                        snap.recompute_phase(false);
+                    }
+                }
+            }
+            maybe_act = action_rx.recv() => {
+                let Some(act) = maybe_act else { break };
+                match act {
+                    OverlayAction::SpaceInterruptOrMute => {
+                        mic_muted = !mic_muted;
+                        if let Ok(mut snap) = snapshot.lock() {
+                            snap.mic_muted = mic_muted;
+                            snap.status_line = if mic_muted {
+                                "Preview mic muted.".into()
+                            } else {
+                                "Preview mic live!".into()
+                            };
+                        }
+                    }
+                    OverlayAction::SetMode(m) => {
+                        mode = m;
+                        if let Ok(mut snap) = snapshot.lock() {
+                            snap.mode = mode;
+                            snap.status_line = format!("Mode -> {mode}");
+                        }
+                    }
+                    OverlayAction::CycleMode => {
+                        mode = match mode {
+                            ProxyMode::Coach => ProxyMode::Ghost,
+                            ProxyMode::Ghost => ProxyMode::Direct,
+                            ProxyMode::Direct => ProxyMode::Coach,
+                        };
+                        if let Ok(mut snap) = snapshot.lock() {
+                            snap.mode = mode;
+                            snap.status_line = format!("Mode -> {mode}");
+                        }
+                    }
+                    OverlayAction::ToggleHeadphones => {
+                        headphones = !headphones;
+                        if let Ok(mut snap) = snapshot.lock() {
+                            snap.headphones = headphones;
+                        }
+                    }
+                    OverlayAction::EscCancelAll | OverlayAction::UndoCheckpoint => {
+                        if let Ok(mut snap) = snapshot.lock() {
+                            snap.flash_revision = snap.flash_revision.wrapping_add(1);
+                            snap.status_line = "Shockwave preview — attach `-- agy acp` for live cancel/undo!".into();
+                        }
+                    }
+                    OverlayAction::TypedPrompt(text) => {
+                        if let Ok(mut snap) = snapshot.lock() {
+                            snap.last_user_text = text.clone();
+                            snap.last_live_mirror = format!("Preview toast: \"{text}\"");
+                            snap.mirror_revision = snap.mirror_revision.wrapping_add(1);
+                        }
+                    }
+                    OverlayAction::EnterDispatchNow
+                    | OverlayAction::ApprovePermission
+                    | OverlayAction::DenyPermission => {}
+                    OverlayAction::Quit => break,
+                }
+            }
+        }
+    }
+
+    if let Ok(mut snap) = snapshot.lock() {
+        snap.session_ended = true;
+    }
+    Ok(())
 }
 
 fn clear_meter_line() {

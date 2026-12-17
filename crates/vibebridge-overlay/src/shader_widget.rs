@@ -2,9 +2,7 @@
 
 use crate::state::{OrbUniforms, OverlayPhase, OverlaySnapshot};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
-use eframe::egui_wgpu::{
-    self, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu,
-};
+use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
 use std::borrow::Cow;
 
 /// Embedded WGSL source for the 60fps audio-reactive liquid-mirror orb (`shaders/orb.wgsl`).
