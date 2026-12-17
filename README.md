@@ -11,7 +11,7 @@ A transparent, single-binary Rust ACP proxy that transpiles raw creative intent,
 <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue">
 <img alt="rust" src="https://img.shields.io/badge/rust-2024-orange?logo=rust&logoColor=white">
 <img alt="ci" src="https://img.shields.io/github/actions/workflow/status/buckster123/VibeBridge/ci.yml?label=ci">
-<img alt="status" src="https://img.shields.io/badge/status-v0.3%20%C2%B7%20live-brightgreen">
+<img alt="status" src="https://img.shields.io/badge/status-v0.4%20%C2%B7%20live-brightgreen">
 </p>
 
 </div>
@@ -31,52 +31,97 @@ VibeBridge sits transparently between your ACP editor (Zed, JetBrains, Neovim, v
 - **1-Line Live Mirror & Faded Scaffolding:** Shows `🪞 Translating "ledge jumps feel less unfair" → adding a 120ms post-ledge jump grace window (devs call this **coyote time**).` — introducing at most **one** term per turn (Rule of One), and automatically fading explanations once you start using the term naturally (persisted locally in SQLite).
 - **Boomer-Proof "Undo Garbanzo" Checkpoints:** Automatically captures non-destructive Shadow Git snapshots before every `Coach` dispatch under private refs (`refs/vibebridge/checkpoints/*`, or `.vibe/shadow.git` in plain folders with zero `git init`) without touching `HEAD` or staged hunks, so `/undo` or *"garbanzo, undo!"* rewinds bad turns in milliseconds.
 - **Full-Duplex Barge-In Voice Companion (`vibebridge voice`):** Built to survive chaotic, high-energy voice prompting ("xQc mode") — pure-Rust RNNoise neural denoiser/VAD (`nnnoiseless`), automatic broken-mic DC-rail healing, bare-laptop speaker echo-guard (plus `--headphones` open talk-over), `<20ms` playback kill on barge-in, an interruptible 1.2s staging grace window, acoustic prosody emphasis tagging (`[emphasis: high]`), mid-flight ACP `session/cancel` + Shadow Git undo, hardware self-discovery (`voice doctor`), and pluggable **Google Gemini Live** (API default), **xAI Grok Voice**, **OpenAI Realtime**, and **100% Local PipeWire Smart Cascade** backends.
-- **Floating Audio-Reactive WGSL Shader Orb & Boomer Control HUD (`--overlay` / `vibebridge overlay`):** Draggable, frameless always-on-top desktop widget featuring a 60fps WGSL liquid-mirror plasma orb (with a zero-GPU vector fallback via `--no-shader` or in-UI toggle), floating 1-line Live Mirror toast pills, and a click/right-click/hover expandable Boomer Control Drawer with big-button parity for every TUI action (`Mute/Cut`, `Send Now`, `Stop Worker`, `Undo Garbanzo`, `Coach/Ghost/Direct`, inline `Allow/Deny`, and hybrid quick-type).
+- **Floating Audio-Reactive WGSL Shader Orb & Boomer Control HUD (`--overlay` / `vibebridge overlay`):** Draggable, frameless always-on-top desktop widget featuring a 60fps WGSL liquid-mirror plasma orb (with a zero-GPU vector fallback via `--no-shader` or in-UI toggle), floating 1-line Live Mirror toast pills, and a click/right-click/hover expandable Boomer Control Drawer with big-button parity for every TUI action (`Mute/Cut`, `Send Now`, `Stop Worker`, `Undo Garbanzo`, `Coach/Ghost/Direct`, inline `Allow/Deny`, hybrid quick-type, and a built-in `⚙ Setup` tab).
+- **Boomer-Proof Installer & Onboarding (`vibebridge setup`):** 1-line SHA-256 verified Linux installer (`scripts/install.sh`) + built-in TUI and visual GUI (`vibebridge setup --gui`) onboarding wizard that auto-detects **Antigravity (`agy`)** and sibling ACP harnesses, probes mic & GPU health, stores voice API keys (`chmod 0600`), safely wires Zed (`--wire-zed` with automatic `.bak` backup), and installs a clickable Linux app menu icon (`--install-desktop`).
 - **Shareable Team Packs:** Ships 5 built-in TOML domain packs (`gamedev`, `web-vibe`, `tools-backend`, `shaders-vfx`, `rage-director`) and auto-merges repo-committed `.vibe/pack.toml` so friends inherit your project's slang and architecture guardrails instantly.
 
 ## Install
 
+### Option A — 1-Line Boomer Install (Linux x86_64, no Rust toolchain required)
+
 ```sh
+curl -fsSL https://raw.githubusercontent.com/buckster123/VibeBridge/main/scripts/install.sh | sh
+```
+
+What it does (zero hidden `sudo`):
+1. Downloads the latest prebuilt `vibebridge` binary from GitHub Releases and verifies its **SHA-256** checksum.
+2. Installs to `~/.local/bin/vibebridge` and checks your `PATH`, `git`, and PipeWire/ALSA tools.
+3. Launches the guided **`vibebridge setup`** onboarding wizard (or run `vibebridge setup --gui` anytime for the visual floating Setup Drawer!).
+
+> [!NOTE]
+> Precompiled GitHub Releases currently ship for **Linux `x86_64`**. Native **macOS (Apple Silicon)** and **Windows 11** builds + CoreAudio/WASAPI audio + PowerShell installer are queued next in **v0.5 (Slice S9)**.
+
+### Option B — Manual / Nerdy Step-by-Step Install (Build from Source)
+
+Prefer building everything yourself (or running on another architecture)? Only Rust `1.88+` and `git` are needed:
+
+```sh
+# Fast one-liner via Cargo (installs `vibebridge` into ~/.cargo/bin)
+cargo install --git https://github.com/buckster123/VibeBridge vibebridge-cli
+
+# Or clone & build the single standalone release binary manually
 git clone https://github.com/buckster123/VibeBridge
 cd VibeBridge
 cargo build --release --workspace
-# Single standalone binary lands at target/release/vibebridge
-# Optional: install into ~/.local/bin
-cp target/release/vibebridge ~/.local/bin/vibebridge
+install -Dm755 target/release/vibebridge ~/.local/bin/vibebridge
+
+# Inspect your environment without prompts
+vibebridge setup --check
 ```
 
-## Quick Start
+## Quick Start — Headline Integration: Antigravity CLI (`agy`)
 
-### 1. Wrap any ACP coding agent (Newcomer Default — Zero API Keys)
+### 1. Run Guided Onboarding (TUI or Visual GUI)
+
+```sh
+# Interactive terminal wizard (auto-detects `agy`, checks mic, saves keys chmod 0600, wires Zed + app icon)
+vibebridge setup
+
+# Or open the visual Boomer Setup GUI directly (floating orb + click-to-configure Setup Drawer)
+vibebridge setup --gui
+
+# One-shot automation flags (non-interactive)
+vibebridge setup --check            # Diagnostics only (zero mutation)
+vibebridge setup --wire-zed         # Safely register VibeBridge (AGY) in ~/.config/zed/settings.json (.bak backup)
+vibebridge setup --install-desktop  # Add clickable "VibeBridge Voice" icon to your Linux app menu
+```
+
+### 2. Launch Voice + Floating WGSL Shader Orb with `agy`
+
+```sh
+# Full-duplex voice + 60fps audio-reactive orb wrapping Antigravity CLI (`agy`)
+vibebridge --pack rage-director voice start --overlay -- agy acp --disable-telemetry
+
+# Or start in a fresh test folder (`--create-cwd` creates it automatically)
+vibebridge --pack rage-director voice start --overlay --cwd /tmp/vibe-test --create-cwd -- agy acp --disable-telemetry
+```
+
+### 3. Text-Only ACP Wrap (Zero API Keys — Uses Your `agy` Subscription)
 
 ```sh
 # Antigravity CLI (`agy acp`) — uses your existing harness subscription via hidden ACP side-session
-vibebridge wrap -- agy acp
+vibebridge wrap -- agy acp --disable-telemetry
 
 # Optional: add streamer/game-director macros (`mega cook`, `swarm it`, `garbanzo`, `just say boop`)
-vibebridge --pack rage-director wrap -- agy acp
+vibebridge --pack rage-director wrap -- agy acp --disable-telemetry
 ```
 
-Configure Zed (`~/.config/zed/settings.json` under `agent_servers`) or any ACP client to launch `vibebridge` directly:
+**Manual Zed Configuration** (if you prefer editing `~/.config/zed/settings.json` by hand instead of `vibebridge setup --wire-zed`):
 
 ```json
 {
   "agent_servers": {
-    "VibeBridge (Antigravity)": {
+    "VibeBridge (Antigravity CLI (AGY))": {
       "command": "vibebridge",
-      "args": ["wrap", "--", "agy", "acp"]
+      "args": ["wrap", "--", "agy", "acp", "--disable-telemetry"]
     }
   }
 }
 ```
 
-Or slot VibeBridge into an existing multi-proxy ACP conductor chain:
+Other supported ACP harnesses slot right in after `--` (`claude acp`, `gemini --experimental-acp`, `codex acp`, `goose acp`), or slot VibeBridge into an existing multi-proxy ACP conductor chain with `vibebridge proxy`.
 
-```sh
-vibebridge proxy
-```
-
-### 2. Test transpilation right in your terminal (`dry-run`)
+### 4. Test Transpilation Right in Your Terminal (`dry-run`)
 
 ```sh
 # Zero-API-key using local `agy` runtime
@@ -90,7 +135,7 @@ vibebridge --provider openai-compat --base-url http://127.0.0.1:11434/v1 --model
 vibebridge --provider mock dry-run "make less unfair ledge jumps please"
 ```
 
-### 3. Full-Duplex Voice Companion (`vibebridge voice`)
+### 5. Full-Duplex Voice Companion & Manual Voice Setup (`vibebridge voice`)
 
 VibeBridge inspects your CPU, RAM, GPU/VRAM, PipeWire/ALSA audio devices, local STT/TTS sidecars, and keys to recommend the right voice lane automatically:
 
@@ -99,19 +144,15 @@ VibeBridge inspects your CPU, RAM, GPU/VRAM, PipeWire/ALSA audio devices, local 
 vibebridge voice doctor
 vibebridge voice devices
 
-# 2. Optional cloud full-duplex onboarding (stores keys in ~/.config/vibebridge/env with chmod 0600)
+# 2. Manual voice key setup (or create ~/.config/vibebridge/env with chmod 0600 manually)
 vibebridge voice setup --gemini     # Google AI Studio default (gemini-3.1-flash-live-preview)
 vibebridge voice setup --xai        # xAI Grok Voice Realtime (grok-voice-latest)
 
-# 3. Launch a live full-duplex voice coding session wrapping any ACP agent!
-#    Auto-picks Gemini Live when configured, or Local PipeWire Cascade when apex-stt/whisper-cpp is ready.
+# 3. Launch terminal-only voice session (or pass --overlay for the floating WGSL orb)
 vibebridge voice start -- agy acp --disable-telemetry
 
 # Force 100% free local voice (PipeWire + apex-stt/whisper-cpp + Kokoro apex-tts/espeak-ng)
 vibebridge voice start --voice-backend local -- agy acp --disable-telemetry
-
-# High-energy streamer / game-director mode with the floating 60fps WGSL shader orb & Boomer HUD!
-vibebridge --pack rage-director voice start --overlay --cwd /tmp/vibe-test --create-cwd -- agy acp --disable-telemetry
 
 # Zero-GPU vector orb fallback (or start with the Boomer Control Drawer open / hover-to-expand)
 vibebridge voice start --overlay --no-shader --overlay-expanded -- agy acp --disable-telemetry
@@ -120,7 +161,7 @@ vibebridge voice start --overlay --no-shader --overlay-expanded -- agy acp --dis
 vibebridge overlay
 ```
 
-**Floating Overlay Controls:** Drag the orb anywhere on any monitor · Left-click or Right-click (or enable `🖱 Hover`) to open the **Boomer Control Drawer** (`Mute/Cut [Space]`, `Send Now [Enter]`, `Stop Worker [Esc]`, `Undo [u]`, `Coach/Ghost/Direct`, inline `Allow/Deny`, hybrid quick-type box, live `✨ Shader ON/OFF`, `🎧 Headphones / 🔊 Echo-Guard`, `📌 Pin`, `Quit`).
+**Floating Overlay Controls:** Drag the orb anywhere on any monitor · Left-click or Right-click (or enable `🖱 Hover`) to open the **Boomer Control Drawer** (`Mute/Cut [Space]`, `Send Now [Enter]`, `Stop Worker [Esc]`, `Undo [u]`, `Coach/Ghost/Direct`, inline `Allow/Deny`, hybrid quick-type box, `⚙ Setup` tab, live `✨ Shader ON/OFF`, `🎧 Headphones / 🔊 Echo-Guard`, `📌 Pin`, `Quit`).
 
 **Live Voice HUD Hotkeys:** `[Space]` Interrupt / Mute Mic · `[Enter]` Send Staged Prompt Now · `[Esc]` Cancel Active Worker Turn (`session/cancel`) · `[u]` Shadow Git `/undo` · `[m]` Cycle Mode (`coach`/`ghost`/`direct`) · `[y]`/`[n]` Allow/Deny Worker Tool · `[t]` Type Hybrid Prompt · `[q]` Quit.
 
@@ -132,13 +173,14 @@ vibebridge overlay
 | **`local`** *(Tier A Laptop CPU/iGPU)* | PipeWire + `DuplexController` (1.2s grace window) + `apex-stt`/`whisper-cpp` + `apex-tts` Kokoro/`espeak-ng` | 200ms pre-roll VAD, `[emphasis: high]` tagging, `<20ms` playback flush, zero cloud spend |
 | **`local-duplex-ws`** *(Tier B ≥16 GB VRAM)* | `VIBEBRIDGE_LOCAL_VOICE_WS` (PersonaPlex-7B / Kyutai Unmute bridge) | Full-duplex local STS WebSocket |
 
-### 4. CLI & In-Chat Slash Commands
+### 6. CLI & In-Chat Slash Commands
 
 | CLI Command | What it does |
 |-------------|--------------|
+| `vibebridge setup [--gui\|--check\|--wire-zed\|--install-desktop]` | Boomer-proof TUI or floating GUI onboarding wizard (`agy` headline detection, mic/GPU check, keys, Zed & desktop icon) |
 | `vibebridge voice start --overlay -- <agent-cmd>` | Launches full-duplex voice + floating 60fps WGSL orb & Boomer Control HUD |
 | `vibebridge overlay` | Launches the standalone floating shader orb hooked live to your mic (preview/test) |
-| `vibebridge voice doctor\|devices\|setup` | Hardware/audio compute scanner, auto-heal mic probe, PipeWire/ALSA device list, and `chmod 0600` onboarding |
+| `vibebridge voice doctor\|devices\|setup` | Hardware/audio compute scanner, auto-heal mic probe, PipeWire/ALSA device list, and `chmod 0600` key setup |
 | `vibebridge wrap -- <agent-cmd>` | Embeds the ACP conductor and wraps `<agent-cmd>` as a single stdio agent |
 | `vibebridge proxy` | Runs strictly as a composable `Proxy.v1()` component for external conductors |
 | `vibebridge dry-run "<prompt>"` | Runs Repo Radar + Pack Merger + Ledger + Transpiler locally (`--json`, `--no-ledger`) |
@@ -185,7 +227,7 @@ vibebridge overlay
 | [`docs/voice-design.md`](docs/voice-design.md) | Full-duplex S6 voice state machine, 4-lane voice engines & hardware doctor contract |
 | [`docs/overlay-design.md`](docs/overlay-design.md) | Floating S7 WGSL shader orb, 64-byte uniforms & Boomer Control HUD contract |
 | [`docs/gotchas.md`](docs/gotchas.md) | Load-bearing technical invariants & verified field discoveries |
-| [`BACKLOG.md`](BACKLOG.md) | Slice ledger (`S0`–`S7b`) and post-v0.3 parking |
+| [`BACKLOG.md`](BACKLOG.md) | Slice ledger (`S0`–`S9`) and post-v0.5 parking |
 
 ## License
 

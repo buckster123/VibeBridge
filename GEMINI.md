@@ -96,4 +96,4 @@ cargo build --workspace
 | [`docs/voice-design.md`](docs/voice-design.md) | **The S6 voice contract** — duplex barge-in state machine, Gemini Live / Grok / Local cascade, hardware doctor |
 | [`docs/overlay-design.md`](docs/overlay-design.md) | **The S7 floating overlay contract** — `eframe`/`wgpu` WGSL audio-reactive orb, Boomer Control Drawer, main-thread model |
 | [`docs/gotchas.md`](docs/gotchas.md) | **Any subsystem change — grep it first** |
-| [`BACKLOG.md`](BACKLOG.md) | Outstanding slices (`S0`–`S7b`) and post-v0.3 parking |
+| [`BACKLOG.md`](BACKLOG.md) | Outstanding slices (`S0`–`S9`) and post-v0.5 parking |

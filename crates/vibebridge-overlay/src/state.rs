@@ -59,8 +59,8 @@ impl OverlayPhase {
     }
 }
 
-/// 1:1 GUI actions mirroring every TUI hotkey so boomers and keyboard users share identical behavior.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 1:1 GUI actions mirroring every TUI hotkey plus boomer-proof Setup actions.
+#[derive(Clone, PartialEq, Eq)]
 pub enum OverlayAction {
     /// `[Space]` — instant `<20ms` cut of coach playback, or toggle mic mute when idle.
     SpaceInterruptOrMute,
@@ -82,8 +82,54 @@ pub enum OverlayAction {
     TypedPrompt(String),
     /// Toggle bare-laptop echo-guard vs open headphones barge-in mode.
     ToggleHeadphones,
+    /// Save an API key from the GUI Setup tab into `chmod 0600 ~/.config/vibebridge/env`.
+    SaveApiKey { env_key: String, value: String },
+    /// One-click backed-up Zed `agent_servers` integration from GUI Setup tab.
+    WireZed,
+    /// One-click Linux `.desktop` app menu launcher installer from GUI Setup tab.
+    InstallDesktopLauncher,
     /// Cleanly shut down both the floating overlay and wrapped voice/ACP session.
     Quit,
+}
+
+impl std::fmt::Debug for OverlayAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SaveApiKey { env_key, value } => f
+                .debug_struct("SaveApiKey")
+                .field("env_key", env_key)
+                .field("value", &format!("<redacted len={}>", value.len()))
+                .finish(),
+            Self::SpaceInterruptOrMute => f.write_str("SpaceInterruptOrMute"),
+            Self::EnterDispatchNow => f.write_str("EnterDispatchNow"),
+            Self::EscCancelAll => f.write_str("EscCancelAll"),
+            Self::UndoCheckpoint => f.write_str("UndoCheckpoint"),
+            Self::SetMode(m) => f.debug_tuple("SetMode").field(m).finish(),
+            Self::CycleMode => f.write_str("CycleMode"),
+            Self::ApprovePermission => f.write_str("ApprovePermission"),
+            Self::DenyPermission => f.write_str("DenyPermission"),
+            Self::TypedPrompt(t) => f.debug_tuple("TypedPrompt").field(t).finish(),
+            Self::ToggleHeadphones => f.write_str("ToggleHeadphones"),
+            Self::WireZed => f.write_str("WireZed"),
+            Self::InstallDesktopLauncher => f.write_str("InstallDesktopLauncher"),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
+}
+
+/// Environment & onboarding diagnostics rendered inside the overlay's `⚙ Setup` tab.
+#[derive(Debug, Clone, Default)]
+pub struct OverlaySetupInfo {
+    /// `(display_name, is_installed)` pairs (Antigravity `agy` first).
+    pub harnesses: Vec<(String, bool)>,
+    pub mic_health: String,
+    pub recommended_lane: String,
+    pub has_gemini_key: bool,
+    pub has_xai_key: bool,
+    pub has_local_stt: bool,
+    pub zed_detected: bool,
+    pub launch_hint: String,
+    pub feedback: String,
 }
 
 /// Compact shared snapshot updated by the background runtime and read at 60fps by the overlay UI.
@@ -122,6 +168,8 @@ pub struct OverlaySnapshot {
     pub flash_revision: u64,
     /// Set true by background runtime when the underlying session exits so the overlay can close cleanly.
     pub session_ended: bool,
+    /// Onboarding & hardware diagnostics displayed inside the drawer's `⚙ Setup` tab.
+    pub setup: OverlaySetupInfo,
 }
 
 impl Default for OverlaySnapshot {
@@ -156,6 +204,7 @@ impl Default for OverlaySnapshot {
             mirror_revision: 0,
             flash_revision: 0,
             session_ended: false,
+            setup: OverlaySetupInfo::default(),
         }
     }
 }

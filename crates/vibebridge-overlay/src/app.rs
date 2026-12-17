@@ -14,7 +14,7 @@ use vibebridge_core::config::ProxyMode;
 
 const ORB_COMPACT_SIZE: Vec2 = Vec2::new(118.0, 118.0);
 const ORB_TOAST_SIZE: Vec2 = Vec2::new(372.0, 118.0);
-const DRAWER_EXPANDED_SIZE: Vec2 = Vec2::new(372.0, 512.0);
+const DRAWER_EXPANDED_SIZE: Vec2 = Vec2::new(372.0, 540.0);
 const MIRROR_TOAST_DURATION: Duration = Duration::from_secs(7);
 
 /// Startup configuration for the floating overlay window.
@@ -24,6 +24,8 @@ pub struct OverlayLaunchConfig {
     pub shader_enabled: bool,
     /// Open directly into the expanded Boomer Control Drawer instead of compact orb.
     pub start_expanded: bool,
+    /// Open directly onto the `⚙ Setup` onboarding tab (`vibebridge setup --gui`).
+    pub start_in_setup: bool,
     /// Automatically expand drawer on orb hover (also toggleable live inside the drawer).
     pub hover_expand: bool,
     /// Keep window pinned above all other desktop apps.
@@ -37,6 +39,7 @@ impl Default for OverlayLaunchConfig {
         Self {
             shader_enabled: true,
             start_expanded: false,
+            start_in_setup: false,
             hover_expand: false,
             always_on_top: true,
             title: "VibeBridge Voice".into(),
@@ -53,6 +56,7 @@ pub struct VibeBridgeOverlayApp {
     expanded: bool,
     pinned_open: bool,
     hover_expand: bool,
+    show_setup_tab: bool,
     start_time: Instant,
     hover_level: f32,
     hover_since: Option<Instant>,
@@ -62,6 +66,8 @@ pub struct VibeBridgeOverlayApp {
     last_flash_rev: u64,
     flash_until: Option<Instant>,
     prompt_draft: String,
+    gemini_key_draft: String,
+    xai_key_draft: String,
     quit_sent: bool,
 }
 
@@ -83,7 +89,8 @@ impl VibeBridgeOverlayApp {
 
         configure_dark_glass_theme(&cc.egui_ctx);
 
-        let initial_size = if config.start_expanded {
+        let start_expanded = config.start_expanded || config.start_in_setup;
+        let initial_size = if start_expanded {
             DRAWER_EXPANDED_SIZE
         } else {
             ORB_COMPACT_SIZE
@@ -94,9 +101,10 @@ impl VibeBridgeOverlayApp {
             action_tx,
             shader_enabled: config.shader_enabled,
             has_wgpu_pipeline,
-            expanded: config.start_expanded,
-            pinned_open: config.start_expanded,
+            expanded: start_expanded,
+            pinned_open: start_expanded,
             hover_expand: config.hover_expand,
+            show_setup_tab: config.start_in_setup,
             start_time: Instant::now(),
             hover_level: 0.0,
             hover_since: None,
@@ -106,6 +114,8 @@ impl VibeBridgeOverlayApp {
             last_flash_rev: 0,
             flash_until: None,
             prompt_draft: String::new(),
+            gemini_key_draft: String::new(),
+            xai_key_draft: String::new(),
             quit_sent: false,
         }
     }
@@ -440,12 +450,27 @@ impl VibeBridgeOverlayApp {
                     {
                         self.pinned_open = !self.pinned_open;
                     }
+                    if ui
+                        .selectable_label(self.show_setup_tab, "⚙")
+                        .on_hover_text("Boomer Setup: API keys, mic health, Zed & desktop launcher")
+                        .clicked()
+                    {
+                        self.show_setup_tab = !self.show_setup_tab;
+                    }
                 });
             });
 
             ui.add_space(6.0);
 
-            // ── 2. Inline Worker Permission Card (highest priority when active!) ──
+            if self.show_setup_tab {
+                egui::ScrollArea::vertical()
+                    .max_height(412.0)
+                    .show(ui, |ui| {
+                        self.render_setup_tab(ui, snap, accent);
+                    });
+                ui.add_space(8.0);
+            } else {
+                // ── 2. Inline Worker Permission Card (highest priority when active!) ──
             if let Some(ref title) = snap.pending_permission {
                 Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(68, 46, 12, 230))
@@ -715,6 +740,7 @@ impl VibeBridgeOverlayApp {
             });
 
             ui.add_space(8.0);
+            } // end Controls tab
 
             // ── 8. Visual & Audio Settings Footer + Quit ──
             ui.horizontal(|ui| {
@@ -776,6 +802,7 @@ impl VibeBridgeOverlayApp {
         // If Hover-Expand is enabled and user is NOT pinned open, collapse smoothly when pointer leaves card!
         if self.hover_expand
             && !self.pinned_open
+            && !self.show_setup_tab
             && snap.pending_permission.is_none()
             && !ctx.wants_keyboard_input()
             && !card_resp.response.contains_pointer()
@@ -784,6 +811,208 @@ impl VibeBridgeOverlayApp {
             if ctx.input(|i| i.pointer.hover_pos().is_none()) {
                 self.expanded = false;
             }
+        }
+    }
+
+    fn render_setup_tab(&mut self, ui: &mut egui::Ui, snap: &OverlaySnapshot, accent: Color32) {
+        let setup = &snap.setup;
+
+        // 1. Detected Harnesses & Mic Health Card
+        Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(10, 13, 22, 220))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 68)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("🩺 Environment & Harnesses")
+                        .size(11.5)
+                        .strong()
+                        .color(accent),
+                );
+                ui.add_space(4.0);
+                if setup.harnesses.is_empty() {
+                    ui.label(
+                        RichText::new("Scanning installed coding agents...")
+                            .size(11.0)
+                            .color(Color32::from_rgb(156, 170, 196)),
+                    );
+                } else {
+                    for (name, installed) in setup.harnesses.iter().take(4) {
+                        let icon = if *installed { "✅" } else { "○" };
+                        let col = if *installed {
+                            Color32::from_rgb(136, 238, 172)
+                        } else {
+                            Color32::from_rgb(112, 122, 146)
+                        };
+                        ui.label(
+                            RichText::new(format!("{icon} {name}"))
+                                .size(11.0)
+                                .color(col),
+                        );
+                    }
+                }
+                if !setup.mic_health.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("🎤 {}", setup.mic_health))
+                            .size(10.5)
+                            .color(Color32::from_rgb(196, 210, 234)),
+                    );
+                }
+                if !setup.recommended_lane.is_empty() {
+                    ui.label(
+                        RichText::new(format!("⚡ Best lane: {}", setup.recommended_lane))
+                            .size(10.5)
+                            .color(Color32::from_rgb(156, 222, 248)),
+                    );
+                }
+            });
+
+        ui.add_space(8.0);
+
+        // 2. Voice API Keys (saved strictly chmod 0600 to ~/.config/vibebridge/env!)
+        Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(10, 13, 22, 220))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 68)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("🔑 Voice Keys (saved private chmod 0600)")
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(236, 242, 255)),
+                );
+                ui.add_space(4.0);
+
+                // Google Gemini Live (Default)
+                let gem_badge = if setup.has_gemini_key {
+                    "Google Gemini Live ✅ (aistudio.google.com/apikey)"
+                } else {
+                    "Google Gemini Live — Recommended (aistudio.google.com/apikey)"
+                };
+                ui.label(
+                    RichText::new(gem_badge)
+                        .size(10.5)
+                        .color(Color32::from_rgb(176, 204, 244)),
+                );
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        Vec2::new(244.0, 26.0),
+                        egui::TextEdit::singleline(&mut self.gemini_key_draft)
+                            .password(true)
+                            .hint_text("Paste GEMINI_API_KEY..."),
+                    );
+                    if ui
+                        .add_sized(
+                            Vec2::new(66.0, 26.0),
+                            egui::Button::new(RichText::new("Save").size(11.5).strong())
+                                .fill(Color32::from_rgb(38, 92, 136))
+                                .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                        && !self.gemini_key_draft.trim().is_empty()
+                    {
+                        let val = self.gemini_key_draft.trim().to_string();
+                        self.gemini_key_draft.clear();
+                        self.send_action(OverlayAction::SaveApiKey {
+                            env_key: "GEMINI_API_KEY".into(),
+                            value: val,
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // xAI Grok Voice (Alt)
+                let xai_badge = if setup.has_xai_key {
+                    "xAI Grok Voice ✅ (console.x.ai)"
+                } else {
+                    "xAI Grok Voice — Alt (console.x.ai)"
+                };
+                ui.label(
+                    RichText::new(xai_badge)
+                        .size(10.5)
+                        .color(Color32::from_rgb(176, 190, 220)),
+                );
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        Vec2::new(244.0, 26.0),
+                        egui::TextEdit::singleline(&mut self.xai_key_draft)
+                            .password(true)
+                            .hint_text("Paste XAI_API_KEY..."),
+                    );
+                    if ui
+                        .add_sized(
+                            Vec2::new(66.0, 26.0),
+                            egui::Button::new(RichText::new("Save").size(11.5).strong())
+                                .fill(Color32::from_rgb(56, 48, 96))
+                                .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                        && !self.xai_key_draft.trim().is_empty()
+                    {
+                        let val = self.xai_key_draft.trim().to_string();
+                        self.xai_key_draft.clear();
+                        self.send_action(OverlayAction::SaveApiKey {
+                            env_key: "XAI_API_KEY".into(),
+                            value: val,
+                        });
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // 3. One-Click Boomer Integrations (Zed + Linux App Menu Icon)
+        ui.columns(2, |cols| {
+            let zed_label = if setup.zed_detected {
+                "🔌 Wire into Zed"
+            } else {
+                "🔌 Write Zed Config"
+            };
+            if cols[0]
+                .add_sized(
+                    Vec2::new(cols[0].available_width(), 32.0),
+                    egui::Button::new(RichText::new(zed_label).size(11.5).strong())
+                        .fill(Color32::from_rgb(34, 66, 78))
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                self.send_action(OverlayAction::WireZed);
+            }
+            if cols[1]
+                .add_sized(
+                    Vec2::new(cols[1].available_width(), 32.0),
+                    egui::Button::new(RichText::new("🖥 Add App Icon").size(11.5).strong())
+                        .fill(Color32::from_rgb(44, 58, 94))
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                self.send_action(OverlayAction::InstallDesktopLauncher);
+            }
+        });
+
+        if !setup.feedback.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(&setup.feedback)
+                    .size(11.0)
+                    .color(Color32::from_rgb(138, 238, 178)),
+            );
+        }
+        if !setup.launch_hint.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Run: {}", setup.launch_hint))
+                    .size(10.0)
+                    .color(Color32::from_rgb(148, 162, 192)),
+            );
         }
     }
 }
@@ -808,7 +1037,8 @@ pub fn run_overlay_native(
     action_tx: mpsc::Sender<OverlayAction>,
     config: OverlayLaunchConfig,
 ) -> Result<()> {
-    let initial_size = if config.start_expanded {
+    let start_expanded = config.start_expanded || config.start_in_setup;
+    let initial_size = if start_expanded {
         DRAWER_EXPANDED_SIZE
     } else {
         ORB_COMPACT_SIZE

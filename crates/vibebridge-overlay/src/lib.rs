@@ -8,4 +8,4 @@ pub mod shader_widget;
 pub mod state;
 
 pub use app::{OverlayLaunchConfig, VibeBridgeOverlayApp, run_overlay_native};
-pub use state::{OrbUniforms, OverlayAction, OverlayPhase, OverlaySnapshot};
+pub use state::{OrbUniforms, OverlayAction, OverlayPhase, OverlaySetupInfo, OverlaySnapshot};
