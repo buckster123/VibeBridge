@@ -11,7 +11,7 @@ A transparent, single-binary Rust ACP proxy that transpiles raw creative intent,
 <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue">
 <img alt="rust" src="https://img.shields.io/badge/rust-2024-orange?logo=rust&logoColor=white">
 <img alt="ci" src="https://img.shields.io/github/actions/workflow/status/buckster123/VibeBridge/ci.yml?label=ci">
-<img alt="status" src="https://img.shields.io/badge/status-v0.1%20%C2%B7%20live-brightgreen">
+<img alt="status" src="https://img.shields.io/badge/status-v0.2%20%C2%B7%20live-brightgreen">
 </p>
 
 </div>
@@ -30,6 +30,7 @@ VibeBridge sits transparently between your ACP editor (Zed, JetBrains, Neovim, v
 - **Optimistic Prompt Transpiler (3 Lanes):** Compiles plain sensory descriptions into structured, stack-grounded `CleanWorkOrder` specs (~90% immediate dispatch with opinionated defaults; only pauses to ask a visual A/B question on genuine structural forks).
 - **1-Line Live Mirror & Faded Scaffolding:** Shows `🪞 Translating "ledge jumps feel less unfair" → adding a 120ms post-ledge jump grace window (devs call this **coyote time**).` — introducing at most **one** term per turn (Rule of One), and automatically fading explanations once you start using the term naturally (persisted locally in SQLite).
 - **Boomer-Proof "Undo Garbanzo" Checkpoints:** Automatically captures non-destructive Shadow Git snapshots before every `Coach` dispatch under private refs (`refs/vibebridge/checkpoints/*`, or `.vibe/shadow.git` in plain folders with zero `git init`) without touching `HEAD` or staged hunks, so `/undo` or *"garbanzo, undo!"* rewinds bad turns in milliseconds.
+- **Full-Duplex Barge-In Voice Companion (`vibebridge voice`):** Built to survive chaotic, high-energy voice prompting ("xQc mode") — `<20ms` playback kill on barge-in, an interruptible 1.2s staging grace window that merges 1-second mind-changes (*"wait no, make it red!"*) with **zero** wasted worker tokens, acoustic prosody emphasis tagging (`[emphasis: high]`), mid-flight ACP `session/cancel` + Shadow Git undo, hardware self-discovery (`voice doctor`), and pluggable **Google Gemini Live** (API default), **xAI Grok Voice**, **OpenAI Realtime**, and **100% Local PipeWire Smart Cascade** backends.
 - **Shareable Team Packs:** Ships 5 built-in TOML domain packs (`gamedev`, `web-vibe`, `tools-backend`, `shaders-vfx`, `rage-director`) and auto-merges repo-committed `.vibe/pack.toml` so friends inherit your project's slang and architecture guardrails instantly.
 
 ## Install
@@ -88,10 +89,46 @@ vibebridge --provider openai-compat --base-url http://127.0.0.1:11434/v1 --model
 vibebridge --provider mock dry-run "make less unfair ledge jumps please"
 ```
 
-### 3. CLI & In-Chat Slash Commands
+### 3. Full-Duplex Voice Companion (`vibebridge voice`)
+
+VibeBridge inspects your CPU, RAM, GPU/VRAM, PipeWire/ALSA audio devices, local STT/TTS sidecars, and keys to recommend the right voice lane automatically:
+
+```sh
+# 1. Scan your hardware & audio stack (zero mutation)
+vibebridge voice doctor
+vibebridge voice devices
+
+# 2. Optional cloud full-duplex onboarding (stores keys in ~/.config/vibebridge/env with chmod 0600)
+vibebridge voice setup --gemini     # Google AI Studio default (gemini-3.1-flash-live-preview)
+vibebridge voice setup --xai        # xAI Grok Voice Realtime (grok-voice-latest)
+
+# 3. Launch a live full-duplex voice coding session wrapping any ACP agent!
+#    Auto-picks Gemini Live when configured, or Local PipeWire Cascade when apex-stt/whisper-cpp is ready.
+vibebridge voice start -- agy acp --disable-telemetry
+
+# Force 100% free local voice (PipeWire + apex-stt/whisper-cpp + Kokoro apex-tts/espeak-ng)
+vibebridge voice start --voice-backend local -- agy acp --disable-telemetry
+
+# High-energy streamer / game-director mode with hands-free auto-approve (Shadow Git guarded!)
+vibebridge --pack rage-director voice start --auto-approve -- agy acp --disable-telemetry
+```
+
+**Live Voice HUD Hotkeys:** `[Space]` Interrupt / Mute Mic · `[Enter]` Send Staged Prompt Now · `[Esc]` Cancel Active Worker Turn (`session/cancel`) · `[u]` Shadow Git `/undo` · `[m]` Cycle Mode (`coach`/`ghost`/`direct`) · `[y]`/`[n]` Allow/Deny Worker Tool · `[t]` Type Hybrid Prompt · `[q]` Quit.
+
+| Voice Lane (`--voice-backend`) | Model / Stack | Barge-In & Prosody |
+|--------------------------------|---------------|--------------------|
+| **`gemini-live`** *(Cloud API Default)* | `gemini-3.1-flash-live-preview` (`BidiGenerateContent` WS) | Native `START_OF_ACTIVITY_INTERRUPTS`, direct vocal-tone awareness, 5 async ACP tools |
+| **`grok-live`** *(Cloud Alt)* | `grok-voice-latest` (`wss://api.x.ai/v1/realtime`) | Native `server_vad` barge-in, 24 kHz PCM16, identical 5 async ACP tools |
+| **`openai-realtime`** *(Cloud Alt)* | `gpt-realtime` (`wss://api.openai.com/v1/realtime`) | Shared Realtime WS codec + identical 5 async ACP tools |
+| **`local`** *(Tier A Laptop CPU/iGPU)* | PipeWire + `DuplexController` (1.2s grace window) + `apex-stt`/`whisper-cpp` + `apex-tts` Kokoro/`espeak-ng` | 200ms pre-roll VAD, `[emphasis: high]` tagging, `<20ms` playback flush, zero cloud spend |
+| **`local-duplex-ws`** *(Tier B ≥16 GB VRAM)* | `VIBEBRIDGE_LOCAL_VOICE_WS` (PersonaPlex-7B / Kyutai Unmute bridge) | Full-duplex local STS WebSocket |
+
+### 4. CLI & In-Chat Slash Commands
 
 | CLI Command | What it does |
 |-------------|--------------|
+| `vibebridge voice start -- <agent-cmd>` | Launches a live full-duplex voice coding session + terminal HUD wrapping `<agent-cmd>` |
+| `vibebridge voice doctor\|devices\|setup` | Hardware/audio compute scanner, PipeWire/ALSA device list, and `chmod 0600` onboarding |
 | `vibebridge wrap -- <agent-cmd>` | Embeds the ACP conductor and wraps `<agent-cmd>` as a single stdio agent |
 | `vibebridge proxy` | Runs strictly as a composable `Proxy.v1()` component for external conductors |
 | `vibebridge dry-run "<prompt>"` | Runs Repo Radar + Pack Merger + Ledger + Transpiler locally (`--json`, `--no-ledger`) |
@@ -133,10 +170,11 @@ vibebridge --provider mock dry-run "make less unfair ledge jumps please"
 
 | File | What's in it |
 |------|--------------|
-| [`docs/CHARTER.md`](docs/CHARTER.md) | Binding decisions (`D1`–`D10`), scope fence, build phases |
+| [`docs/CHARTER.md`](docs/CHARTER.md) | Binding decisions (`D1`–`D11`), scope fence, build phases |
 | [`docs/design.md`](docs/design.md) | Complete ACP wire, schema, pack, SQLite ledger & shadow-git contract |
+| [`docs/voice-design.md`](docs/voice-design.md) | Full-duplex S6 voice state machine, 4-lane voice engines & hardware doctor contract |
 | [`docs/gotchas.md`](docs/gotchas.md) | Load-bearing technical invariants & verified field discoveries |
-| [`BACKLOG.md`](BACKLOG.md) | Slice ledger (`S0`–`S6`) and post-v1 parking |
+| [`BACKLOG.md`](BACKLOG.md) | Slice ledger (`S0`–`S6c`) and post-v0.2 parking |
 
 ## License
 

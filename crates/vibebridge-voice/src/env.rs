@@ -376,7 +376,7 @@ pub fn newcomer_onboarding_guide() -> &'static str {
     1. Ensure PipeWire (`pw-record`/`pw-play`) or ALSA (`arecord`/`aplay`) is installed.
     2. Start a local STT endpoint (e.g. `apex-stt` on :8771 or install `whisper-cpp`)
        and optional local TTS (`apex-tts` Kokoro on :8770, `pocket-tts`, or `espeak-ng`).
-    3. Run:  vibebridge voice --voice-backend local -- agy acp
+    3. Run:  vibebridge voice start --voice-backend local -- agy acp
 "#
 }
 

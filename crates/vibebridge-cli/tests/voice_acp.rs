@@ -1,0 +1,473 @@
+//! End-to-end offline Voice-to-ACP integration tests driving `spawn_acp_voice_bridge` +
+//! `run_voice_bridge_loop` against a real in-process `ConductorImpl` + `VibeBridgeProxy` +
+//! mock `Agent.v1()` (proving non-blocking mid-flight barge-in cancel, Shadow Git undo,
+//! Live Mirror spoken feedback, mode switching, and `.vibe/pack.toml` slang promotion).
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
+    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, TextContent,
+};
+use agent_client_protocol::{Agent, Client, ConnectTo};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::{Notify, mpsc};
+use vibebridge_cli::proxy::VibeBridgeProxyConfig;
+use vibebridge_cli::voice_session::{
+    VoiceBridgeLoopConfig, VoiceControlKey, VoiceHudEvent, run_voice_bridge_loop,
+    spawn_acp_voice_bridge,
+};
+use vibebridge_core::config::ProxyMode;
+use vibebridge_core::ledger::Ledger;
+use vibebridge_core::transpiler::{CleanWorkOrder, MockBackend, SlangMapping};
+use vibebridge_voice::duplex::EmphasisLevel;
+use vibebridge_voice::engine::{
+    VoiceCommand, VoiceEvent, VoiceSessionHandle, VoiceToolAction, VoiceToolCall,
+};
+use vibebridge_voice::env::VoiceBackendKind;
+
+#[derive(Default)]
+struct MockVoiceWorkerState {
+    received_prompts: Vec<String>,
+    received_cancels: usize,
+    block_until_cancel: bool,
+    corrupt_file: Option<(PathBuf, String)>,
+    prompt_started: Arc<Notify>,
+    cancel_notify: Arc<Notify>,
+}
+
+#[derive(Clone)]
+struct MockVoiceWorker {
+    state: Arc<Mutex<MockVoiceWorkerState>>,
+}
+
+impl MockVoiceWorker {
+    fn new() -> (Self, Arc<Mutex<MockVoiceWorkerState>>) {
+        let state = Arc::new(Mutex::new(MockVoiceWorkerState::default()));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+impl ConnectTo<Client> for MockVoiceWorker {
+    async fn connect_to(
+        self,
+        client: impl ConnectTo<Agent>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let s_prompt = Arc::clone(&self.state);
+        let s_cancel = Arc::clone(&self.state);
+
+        Agent
+            .v1()
+            .name("mock-voice-worker")
+            .on_receive_request(
+                async move |_req: InitializeRequest, responder, _cx| {
+                    responder.respond(
+                        InitializeResponse::new(ProtocolVersion::V1)
+                            .agent_capabilities(AgentCapabilities::new()),
+                    )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: NewSessionRequest, responder, _cx| {
+                    responder.respond(NewSessionResponse::new(SessionId::new("voice-sess-1")))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: SetSessionConfigOptionRequest, responder, _cx| {
+                    responder.respond(SetSessionConfigOptionResponse::new(vec![]))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: PromptRequest, responder, cx| {
+                    let text: String = req
+                        .prompt
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text(t) => Some(t.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+
+                    let (should_block, corrupt, started, cancel_notify) = {
+                        let mut st = s_prompt.lock().unwrap();
+                        st.received_prompts.push(text.clone());
+                        (
+                            st.block_until_cancel,
+                            st.corrupt_file.clone(),
+                            Arc::clone(&st.prompt_started),
+                            Arc::clone(&st.cancel_notify),
+                        )
+                    };
+
+                    if let Some((path, contents)) = corrupt {
+                        let _ = std::fs::write(path, contents);
+                    }
+
+                    if should_block {
+                        started.notify_one();
+                        cx.spawn(async move {
+                            cancel_notify.notified().await;
+                            let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+                            Ok(())
+                        })?;
+                        return Ok(());
+                    }
+
+                    cx.send_notification(SessionNotification::new(
+                        req.session_id,
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new(format!("done:{text}")),
+                        ))),
+                    ))?;
+                    responder.respond(PromptResponse::new(StopReason::EndTurn))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |_notif: CancelNotification, _cx| {
+                    let notify = {
+                        let mut st = s_cancel.lock().unwrap();
+                        st.received_cancels += 1;
+                        Arc::clone(&st.cancel_notify)
+                    };
+                    notify.notify_one();
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_to(client)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn cloud_voice_tool_calls_dispatch_barge_in_cancel_and_shadow_undo_end_to_end() {
+    let ws = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
+    let src_dir = ws.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let main_rs = src_dir.join("main.rs");
+    std::fs::write(&main_rs, "fn main() { /* pristine */ }\n").unwrap();
+
+    let (worker, worker_state) = MockVoiceWorker::new();
+    {
+        let mut st = worker_state.lock().unwrap();
+        st.block_until_cancel = true;
+        st.corrupt_file = Some((
+            main_rs.clone(),
+            "fn main() { /* BROKEN GARBANZO */ }\n".into(),
+        ));
+    }
+    let prompt_started = Arc::clone(&worker_state.lock().unwrap().prompt_started);
+
+    let proxy_cfg = VibeBridgeProxyConfig {
+        default_mode: ProxyMode::Coach,
+        data_dir_override: Some(data_dir.path().to_path_buf()),
+        backend_override: Some(Arc::new(MockBackend::heuristic())),
+        ..Default::default()
+    };
+
+    let acp = spawn_acp_voice_bridge(proxy_cfg, worker, ws.path().to_path_buf())
+        .await
+        .unwrap();
+
+    // Wire a mock full-duplex cloud VoiceSessionHandle (simulating Gemini Live / Grok Voice).
+    let (v_cmd_tx, mut v_cmd_rx) = mpsc::channel::<VoiceCommand>(32);
+    let (v_ev_tx, v_ev_rx) = mpsc::channel::<VoiceEvent>(32);
+    let voice_handle = VoiceSessionHandle {
+        backend: VoiceBackendKind::GeminiLive,
+        cmd_tx: v_cmd_tx,
+        event_rx: v_ev_rx,
+    };
+
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<VoiceControlKey>(16);
+    let (hud_tx, mut hud_rx) = mpsc::unbounded_channel::<VoiceHudEvent>();
+
+    let loop_cfg = VoiceBridgeLoopConfig {
+        cwd: ws.path().to_path_buf(),
+        data_dir_override: Some(data_dir.path().to_path_buf()),
+        initial_mode: ProxyMode::Coach,
+        primary_domain: "gamedev".into(),
+        vad_threshold_dbfs: -34.0,
+        mute_tts: true,
+        auto_approve: true,
+    };
+
+    let loop_task = tokio::spawn(async move {
+        run_voice_bridge_loop(
+            loop_cfg,
+            acp,
+            voice_handle,
+            None,
+            None,
+            ctrl_rx,
+            hud_tx,
+            None,
+        )
+        .await
+        .unwrap();
+    });
+
+    // 1. Voice model dispatches a clean work order -> creates Shadow Git checkpoint + updates Ledger + starts worker!
+    v_ev_tx
+        .send(VoiceEvent::ToolCall(Box::new(VoiceToolCall {
+            call_id: "gem_1".into(),
+            tool_name: "dispatch_work_order".into(),
+            action: VoiceToolAction::DispatchWorkOrder {
+                live_mirror: "Adding 120ms coyote time so jumps feel forgiving.".into(),
+                work_order: CleanWorkOrder {
+                    objective: "Add 120ms coyote time to player jump".into(),
+                    target_files_or_modules: vec!["src/main.rs".into()],
+                    technical_spec: vec!["Track grounded_grace = 0.12".into()],
+                    guardrails_and_constants: vec!["COYOTE_TIME = 0.12".into()],
+                    verification_criteria: vec!["cargo test".into()],
+                    terse_execution_only: true,
+                },
+                take_safety_checkpoint: true,
+                rollback_previous_turn: false,
+                surfaced_vocab_term: Some("coyote time".into()),
+                learned_slang: Some(SlangMapping {
+                    phrase: "sticky ledges".into(),
+                    technical_spec: "120ms coyote time".into(),
+                }),
+            },
+        })))
+        .await
+        .unwrap();
+
+    // Wait for tool response confirming dispatch AND worker actually receiving the blocked prompt!
+    let dispatch_resp = tokio::time::timeout(Duration::from_secs(5), v_cmd_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        dispatch_resp,
+        VoiceCommand::ToolResponse(r) if r.call_id == "gem_1" && r.ok
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), prompt_started.notified())
+        .await
+        .unwrap();
+
+    // Confirm worker corrupted src/main.rs while running AND received CleanWorkOrder directly!
+    assert!(
+        std::fs::read_to_string(&main_rs)
+            .unwrap()
+            .contains("BROKEN GARBANZO")
+    );
+    {
+        let st = worker_state.lock().unwrap();
+        assert_eq!(st.received_prompts.len(), 1);
+        assert!(st.received_prompts[0].contains("Add 120ms coyote time"));
+    }
+
+    // 2. MID-FLIGHT BARGE-IN: User yells "WAIT STOP!" while worker is still blocked!
+    v_ev_tx
+        .send(VoiceEvent::InterruptPlayback {
+            reason: "gemini-live interrupted".into(),
+        })
+        .await
+        .unwrap();
+    v_ev_tx
+        .send(VoiceEvent::ToolCall(Box::new(VoiceToolCall {
+            call_id: "gem_2".into(),
+            tool_name: "cancel_active_turn".into(),
+            action: VoiceToolAction::CancelActiveTurn {
+                reason: "user yelled STOP!".into(),
+            },
+        })))
+        .await
+        .unwrap();
+
+    // Wait for worker TurnFinished(Cancelled) + ToolResponse for cancel!
+    let mut saw_cancelled_hud = false;
+    let mut saw_worker_finished_cancelled = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && !(saw_cancelled_hud && saw_worker_finished_cancelled)
+    {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), hud_rx.recv()).await
+        {
+            match ev {
+                VoiceHudEvent::BargeInCancelled { .. } => saw_cancelled_hud = true,
+                VoiceHudEvent::WorkerFinished { stop_reason }
+                    if stop_reason.contains("Cancelled") =>
+                {
+                    saw_worker_finished_cancelled = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_cancelled_hud, "HUD must report barge-in cancel");
+    assert!(
+        saw_worker_finished_cancelled,
+        "Blocked worker must abort immediately upon ACP session/cancel"
+    );
+    assert_eq!(worker_state.lock().unwrap().received_cancels, 1);
+
+    // 3. INSTANT SHADOW GIT UNDO: User yells "UNDO THAT GARBANZO!" -> restores src/main.rs!
+    v_ev_tx
+        .send(VoiceEvent::ToolCall(Box::new(VoiceToolCall {
+            call_id: "gem_3".into(),
+            tool_name: "undo_last_turn".into(),
+            action: VoiceToolAction::UndoLastTurn {
+                reason: "garbanzo".into(),
+            },
+        })))
+        .await
+        .unwrap();
+
+    // 4. PROMOTE SLANG -> writes .vibe/pack.toml cleanly!
+    v_ev_tx
+        .send(VoiceEvent::ToolCall(Box::new(VoiceToolCall {
+            call_id: "gem_4".into(),
+            tool_name: "promote_slang".into(),
+            action: VoiceToolAction::PromoteSlang {
+                phrase: "sticky ledges".into(),
+                technical_spec: "120ms coyote time".into(),
+            },
+        })))
+        .await
+        .unwrap();
+
+    let mut saw_undo = false;
+    let mut saw_slang = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(saw_undo && saw_slang) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), hud_rx.recv()).await
+        {
+            match ev {
+                VoiceHudEvent::ShadowUndo { .. } => saw_undo = true,
+                VoiceHudEvent::SlangPromoted { phrase } if phrase == "sticky ledges" => {
+                    saw_slang = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_undo, "Shadow Git undo must execute");
+    assert!(saw_slang, "Slang promotion must succeed");
+
+    // Verify pristine file restored AND .vibe/pack.toml created AND SQLite ledger updated!
+    assert_eq!(
+        std::fs::read_to_string(&main_rs).unwrap(),
+        "fn main() { /* pristine */ }\n"
+    );
+    assert!(ws.path().join(".vibe/pack.toml").is_file());
+
+    let ledger = Ledger::open_in_dir(Some(data_dir.path())).unwrap();
+    let stats = ledger.stats().unwrap();
+    assert_eq!(stats.introduced, 1);
+    assert_eq!(stats.personal_slang_count, 1);
+
+    ctrl_tx.send(VoiceControlKey::Quit).await.unwrap();
+    loop_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn local_cascade_voice_prompt_routes_through_proxy_transpiler_and_speaks_live_mirror() {
+    let ws = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+    let (worker, worker_state) = MockVoiceWorker::new();
+    let proxy_cfg = VibeBridgeProxyConfig {
+        default_mode: ProxyMode::Coach,
+        data_dir_override: Some(data_dir.path().to_path_buf()),
+        backend_override: Some(Arc::new(MockBackend::heuristic())),
+        ..Default::default()
+    };
+
+    let acp = spawn_acp_voice_bridge(proxy_cfg, worker, ws.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let (v_cmd_tx, mut v_cmd_rx) = mpsc::channel::<VoiceCommand>(32);
+    let (v_ev_tx, v_ev_rx) = mpsc::channel::<VoiceEvent>(32);
+    let voice_handle = VoiceSessionHandle {
+        backend: VoiceBackendKind::LocalCascade,
+        cmd_tx: v_cmd_tx,
+        event_rx: v_ev_rx,
+    };
+
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<VoiceControlKey>(16);
+    let (hud_tx, _hud_rx) = mpsc::unbounded_channel::<VoiceHudEvent>();
+
+    let loop_cfg = VoiceBridgeLoopConfig {
+        cwd: ws.path().to_path_buf(),
+        data_dir_override: Some(data_dir.path().to_path_buf()),
+        initial_mode: ProxyMode::Coach,
+        primary_domain: "gamedev".into(),
+        vad_threshold_dbfs: -34.0,
+        mute_tts: false, // Enable TTS feedback so Notice -> VoiceCommand::SpeakText fires!
+        auto_approve: true,
+    };
+
+    let loop_task = tokio::spawn(async move {
+        run_voice_bridge_loop(
+            loop_cfg,
+            acp,
+            voice_handle,
+            None,
+            None,
+            ctrl_rx,
+            hud_tx,
+            None,
+        )
+        .await
+        .unwrap();
+    });
+
+    // Local Cascade emits a finalized spoken prompt -> VibeBridgeProxy transpiles it and emits Live Mirror Notice!
+    v_ev_tx
+        .send(VoiceEvent::LocalPromptReady {
+            prompt: "[emphasis: high] make the jump way more juicy".into(),
+            emphasis: EmphasisLevel::High,
+            rollback_previous_turn: false,
+        })
+        .await
+        .unwrap();
+
+    // Expect Local Cascade to receive VoiceCommand::SpeakText(live_mirror) AND WorkerStatusUpdate!
+    let mut saw_speak = false;
+    let mut saw_worker_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(saw_speak && saw_worker_done) {
+        if let Ok(Some(cmd)) =
+            tokio::time::timeout(Duration::from_millis(500), v_cmd_rx.recv()).await
+        {
+            match cmd {
+                VoiceCommand::SpeakText(mirror) if !mirror.is_empty() => saw_speak = true,
+                VoiceCommand::WorkerStatusUpdate {
+                    is_active: false, ..
+                } => {
+                    saw_worker_done = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_speak,
+        "Local Cascade must receive SpeakText(LiveMirror) from VibeBridgeProxy Notice"
+    );
+    assert!(saw_worker_done, "Worker turn must complete cleanly");
+    assert_eq!(worker_state.lock().unwrap().received_prompts.len(), 1);
+
+    ctrl_tx.send(VoiceControlKey::Quit).await.unwrap();
+    loop_task.await.unwrap();
+}
