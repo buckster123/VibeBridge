@@ -61,8 +61,9 @@ pub fn analyze_pcm16_le(bytes: &[u8]) -> FrameMetrics {
 
     let mut sum_sq = 0.0f64;
     let mut peak = 0.0f32;
-    for chunk in bytes.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for chunk in chunks {
+        let sample = i16::from_le_bytes(*chunk);
         let norm = (f32::from(sample) / 32768.0).abs();
         if norm > peak {
             peak = norm;
