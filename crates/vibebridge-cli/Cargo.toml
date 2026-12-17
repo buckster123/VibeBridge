@@ -16,6 +16,7 @@ agent-client-protocol.workspace = true
 agent-client-protocol-conductor.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true }

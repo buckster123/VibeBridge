@@ -123,10 +123,33 @@ impl RepoRadar {
     }
 }
 
+/// Canonicalizes `path` and strips Windows' `\\?\` NT verbatim prefix so external tools
+/// (especially Git for Windows `git.exe`) and human-readable paths work reliably on all OSes.
+pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    let canon = path.canonicalize()?;
+    Ok(strip_windows_verbatim_prefix(canon))
+}
+
+/// Strips Windows' `\\?\` / `\\?\UNC\` verbatim path prefix when present.
+#[must_use]
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// Scans `workspace_root` respecting `.gitignore` and produces a compact `RepoRadar`.
 pub fn scan_workspace(workspace_root: &Path) -> Result<RepoRadar> {
-    let canonical_root = workspace_root
-        .canonicalize()
+    let canonical_root = canonicalize_clean(workspace_root)
         .with_context(|| format!("failed to canonicalize workspace root {:?}", workspace_root))?;
 
     let workspace_name = canonical_root
@@ -501,8 +524,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 
 /// Ensures `candidate` resolves inside `workspace_root` (rejecting `..` traversal and symlink escapes).
 pub fn confine_path(workspace_root: &Path, candidate: &Path) -> Result<PathBuf> {
-    let canonical_root = workspace_root
-        .canonicalize()
+    let canonical_root = canonicalize_clean(workspace_root)
         .with_context(|| format!("failed to canonicalize root {:?}", workspace_root))?;
 
     for comp in candidate.components() {
@@ -519,8 +541,7 @@ pub fn confine_path(workspace_root: &Path, candidate: &Path) -> Result<PathBuf> 
 
     // If the target exists, canonicalize it directly; otherwise canonicalize its nearest existing ancestor.
     if joined.exists() {
-        let resolved = joined
-            .canonicalize()
+        let resolved = canonicalize_clean(&joined)
             .with_context(|| format!("failed to canonicalize {:?}", joined))?;
         anyhow::ensure!(
             resolved.starts_with(&canonical_root),
@@ -543,8 +564,7 @@ pub fn confine_path(workspace_root: &Path, candidate: &Path) -> Result<PathBuf> 
             .ok_or_else(|| anyhow::anyhow!("path {:?} has no parent", joined))?;
     }
 
-    let mut resolved = ancestor
-        .canonicalize()
+    let mut resolved = canonicalize_clean(ancestor)
         .with_context(|| format!("failed to canonicalize ancestor {:?}", ancestor))?;
     anyhow::ensure!(
         resolved.starts_with(&canonical_root),

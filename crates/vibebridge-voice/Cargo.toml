@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Full-duplex barge-in voice engine, hardware compute scanner, safe 0600 onboarding, and PipeWire/ALSA audio transport for VibeBridge."
+description = "Full-duplex barge-in voice engine, hardware compute scanner, safe 0600 onboarding, and cross-platform PipeWire/ALSA/CoreAudio/WASAPI audio transport for VibeBridge."
 
 [dependencies]
 anyhow.workspace = true
@@ -15,10 +15,14 @@ nnnoiseless.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sysinfo.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 vibebridge-core = { path = "../vibebridge-core" }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

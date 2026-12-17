@@ -216,7 +216,10 @@ impl VoiceKeyStore {
     }
 }
 
-/// Resolves `${VIBEBRIDGE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/vibebridge}/env`.
+/// Resolves the per-user VibeBridge credentials file (`env`):
+/// - Explicit `config_dir_override` or `VIBEBRIDGE_CONFIG_DIR`
+/// - Windows: `%APPDATA%\vibebridge\env` -> `%USERPROFILE%\.config\vibebridge\env`
+/// - Linux/macOS: `${XDG_CONFIG_HOME:-$HOME/.config}/vibebridge/env`
 pub fn resolve_env_file_path(config_dir_override: Option<&Path>) -> Result<PathBuf> {
     if let Some(dir) = config_dir_override {
         return Ok(dir.join("env"));
@@ -226,20 +229,46 @@ pub fn resolve_env_file_path(config_dir_override: Option<&Path>) -> Result<PathB
     {
         return Ok(PathBuf::from(explicit).join("env"));
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
+
+    #[cfg(windows)]
     {
-        return Ok(PathBuf::from(xdg).join("vibebridge").join("env"));
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            return Ok(PathBuf::from(appdata).join("vibebridge").join("env"));
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE")
+            && !profile.trim().is_empty()
+        {
+            return Ok(PathBuf::from(profile)
+                .join(".config")
+                .join("vibebridge")
+                .join("env"));
+        }
+        anyhow::bail!(
+            "could not determine VibeBridge config dir (set VIBEBRIDGE_CONFIG_DIR, APPDATA, or USERPROFILE)"
+        )
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+
+    #[cfg(not(windows))]
     {
-        return Ok(PathBuf::from(home)
-            .join(".config")
-            .join("vibebridge")
-            .join("env"));
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("vibebridge").join("env"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Ok(PathBuf::from(home)
+                .join(".config")
+                .join("vibebridge")
+                .join("env"));
+        }
+        anyhow::bail!(
+            "could not determine VibeBridge config dir (set VIBEBRIDGE_CONFIG_DIR or HOME)"
+        )
     }
-    anyhow::bail!("could not determine VibeBridge config dir (set VIBEBRIDGE_CONFIG_DIR or HOME)")
 }
 
 /// Parses plain `KEY=VALUE` lines (ignoring comments, blank lines, and optional `export ` prefix).
@@ -373,7 +402,7 @@ pub fn newcomer_onboarding_guide() -> &'static str {
     2. Run:  vibebridge voice setup --xai
 
   Option C — 100% Local Free Voice (CPU/iGPU laptop — zero cloud keys)
-    1. Ensure PipeWire (`pw-record`/`pw-play`) or ALSA (`arecord`/`aplay`) is installed.
+    1. Audio I/O uses native CoreAudio (macOS), WASAPI (Windows), or PipeWire/ALSA (Linux).
     2. Start a local STT endpoint (e.g. `apex-stt` on :8771 or install `whisper-cpp`)
        and optional local TTS (`apex-tts` Kokoro on :8770, `pocket-tts`, or `espeak-ng`).
     3. Run:  vibebridge voice start --voice-backend local -- agy acp

@@ -4,8 +4,10 @@
 //! All pure path/JSONC/desktop-file transformations are unit-tested offline in temp dirs.
 
 use anyhow::{Context, Result, bail};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde_json::{Map, Value, json};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use vibebridge_voice::audio::{AudioBackendKind, select_healthy_capture_device};
 use vibebridge_voice::env::{VoiceKeyStore, save_env_key};
@@ -87,9 +89,11 @@ pub fn find_binary_in_path(binary: &str) -> Option<PathBuf> {
         }
         #[cfg(windows)]
         {
-            let exe = dir.join(format!("{binary}.exe"));
-            if exe.is_file() {
-                return Some(exe);
+            for ext in ["exe", "cmd", "bat"] {
+                let win_bin = dir.join(format!("{binary}.{ext}"));
+                if win_bin.is_file() {
+                    return Some(win_bin);
+                }
             }
         }
     }
@@ -165,23 +169,45 @@ pub fn detect_harnesses() -> Vec<DetectedHarness> {
         .collect()
 }
 
-/// Resolves the canonical Zed `settings.json` location (`${XDG_CONFIG_HOME:-$HOME/.config}/zed/settings.json`).
+/// Resolves the canonical Zed `settings.json` location:
+/// - Windows: `%APPDATA%\Zed\settings.json` -> `%USERPROFILE%\.config\zed\settings.json`
+/// - Linux/macOS: `${XDG_CONFIG_HOME:-$HOME/.config}/zed/settings.json`
 #[must_use]
 pub fn default_zed_settings_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
+    #[cfg(windows)]
     {
-        return Some(PathBuf::from(xdg).join("zed").join("settings.json"));
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            return Some(PathBuf::from(appdata).join("Zed").join("settings.json"));
+        }
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("zed")
+                    .join("settings.json")
+            })
     }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| {
-            PathBuf::from(h)
-                .join(".config")
-                .join("zed")
-                .join("settings.json")
-        })
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("zed").join("settings.json"));
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("zed")
+                    .join("settings.json")
+            })
+    }
 }
 
 /// Resolves the XDG user applications folder (`~/.local/share/applications`) for `.desktop` launchers.
@@ -233,6 +259,9 @@ pub async fn collect_setup_diagnostics_inner(
         match AudioBackendKind::detect() {
             Ok(AudioBackendKind::PipeWire) => "PipeWire detected (audio preview disabled)".into(),
             Ok(AudioBackendKind::Alsa) => "ALSA detected (audio preview disabled)".into(),
+            Ok(AudioBackendKind::NativeCpal) => {
+                "Native OS audio ready (audio preview disabled)".into()
+            }
             Err(_) => "Missing PipeWire/ALSA CLI (install `pipewire-utils` or `alsa-utils`)".into(),
         }
     } else {
@@ -243,6 +272,15 @@ pub async fn collect_setup_diagnostics_inner(
                     .unwrap_or_else(|| "Default PipeWire mic healthy".to_string())
             }
             Ok(AudioBackendKind::Alsa) => "ALSA audio available (arecord / aplay)".to_string(),
+            Ok(AudioBackendKind::NativeCpal) => {
+                if cfg!(target_os = "macos") {
+                    "CoreAudio (native macOS audio ready)".to_string()
+                } else if cfg!(windows) {
+                    "WASAPI (native Windows audio ready)".to_string()
+                } else {
+                    "Native OS audio (cpal ready)".to_string()
+                }
+            }
             Err(_) => {
                 "Missing PipeWire/ALSA CLI (install `pipewire-utils` or `alsa-utils`)".to_string()
             }
@@ -493,6 +531,139 @@ fn quote_desktop_arg(arg: &str) -> String {
     }
 }
 
+/// Writes a lightweight clickable macOS `.app` bundle (`VibeBridge Voice.app`) into `apps_dir`
+/// (`~/Applications`) so macOS users can launch VibeBridge from Spotlight or Finder.
+pub fn install_macos_app_bundle(
+    apps_dir: &Path,
+    vibebridge_bin: &Path,
+    agent_cmd: Option<&[String]>,
+) -> Result<PathBuf> {
+    let app_dir = apps_dir.join("VibeBridge Voice.app");
+    let contents = app_dir.join("Contents");
+    let macos_dir = contents.join("MacOS");
+    std::fs::create_dir_all(&macos_dir)
+        .with_context(|| format!("failed to create macOS app bundle {}", macos_dir.display()))?;
+
+    let bin_escaped = shell_single_quote(&vibebridge_bin.display().to_string());
+    let launch_cmd = match agent_cmd {
+        Some(cmd) if !cmd.is_empty() => {
+            let quoted: Vec<String> = cmd.iter().map(|a| shell_single_quote(a)).collect();
+            format!(
+                "exec {bin_escaped} --pack rage-director voice start --overlay -- {}",
+                quoted.join(" ")
+            )
+        }
+        _ => format!("exec {bin_escaped} overlay"),
+    };
+
+    let script = format!("#!/usr/bin/env sh\n{launch_cmd}\n");
+    let exec_path = macos_dir.join("vibebridge-launcher");
+    std::fs::write(&exec_path, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>VibeBridge Voice</string>
+  <key>CFBundleDisplayName</key>
+  <string>VibeBridge Voice</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.buckster123.vibebridge</string>
+  <key>CFBundleExecutable</key>
+  <string>vibebridge-launcher</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.5.0</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>VibeBridge listens to your voice to transpile prompts for your coding agent.</string>
+</dict>
+</plist>
+"#;
+    std::fs::write(contents.join("Info.plist"), plist)?;
+    Ok(app_dir)
+}
+
+/// Writes a clickable Windows Start Menu launcher (`VibeBridge Voice.cmd`) into `programs_dir`.
+pub fn install_windows_start_menu_launcher(
+    programs_dir: &Path,
+    vibebridge_bin: &Path,
+    agent_cmd: Option<&[String]>,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(programs_dir).with_context(|| {
+        format!(
+            "failed to create Start Menu directory {}",
+            programs_dir.display()
+        )
+    })?;
+    let bin = quote_desktop_arg(&vibebridge_bin.display().to_string());
+    let launch_line = match agent_cmd {
+        Some(cmd) if !cmd.is_empty() => {
+            let quoted: Vec<String> = cmd.iter().map(|a| quote_desktop_arg(a)).collect();
+            format!(
+                "{bin} --pack rage-director voice start --overlay -- {}",
+                quoted.join(" ")
+            )
+        }
+        _ => format!("{bin} overlay"),
+    };
+    let script = format!("@echo off\r\nstart \"VibeBridge Voice\" /B {launch_line}\r\n");
+    let dest = programs_dir.join("VibeBridge Voice.cmd");
+    std::fs::write(&dest, script)?;
+    Ok(dest)
+}
+
+/// Installs the native desktop/menu app launcher for the current OS (Linux `.desktop`, macOS `.app`, Windows Start Menu `.cmd`).
+pub fn install_platform_launcher(
+    vibebridge_bin: &Path,
+    agent_cmd: Option<&[String]>,
+) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("HOME not set; cannot locate ~/Applications"))?;
+        install_macos_app_bundle(
+            &PathBuf::from(home).join("Applications"),
+            vibebridge_bin,
+            agent_cmd,
+        )
+    }
+
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var("APPDATA")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("APPDATA not set; cannot locate Start Menu Programs"))?;
+        let programs = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        install_windows_start_menu_launcher(&programs, vibebridge_bin, agent_cmd)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let Some(apps_dir) = default_linux_applications_dir() else {
+            bail!("could not resolve ~/.local/share/applications");
+        };
+        install_linux_desktop_entry(&apps_dir, vibebridge_bin, agent_cmd)
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Resolves the best path to the current `vibebridge` binary for desktop/Zed configs.
 #[must_use]
 pub fn current_vibebridge_bin_path() -> PathBuf {
@@ -605,11 +776,8 @@ pub async fn run_setup_wizard(opts: SetupCliOptions) -> Result<()> {
     }
 
     if opts.install_desktop {
-        let Some(apps_dir) = default_linux_applications_dir() else {
-            bail!("could not resolve ~/.local/share/applications");
-        };
-        let desktop = install_linux_desktop_entry(&apps_dir, &bin_path, Some(&agent_cmd))?;
-        println!("  ✅ Installed desktop launcher: {}", desktop.display());
+        let launcher = install_platform_launcher(&bin_path, Some(&agent_cmd))?;
+        println!("  ✅ Installed desktop launcher: {}", launcher.display());
     }
 
     if opts.check_only || opts.wire_zed || opts.install_desktop {
@@ -676,15 +844,13 @@ pub async fn run_setup_wizard(opts: SetupCliOptions) -> Result<()> {
         }
     }
 
-    if let Some(apps_dir) = default_linux_applications_dir() {
-        eprint!("4b) Add clickable 'VibeBridge Voice' icon to your Linux app menu? [y/N]: ");
-        let _ = std::io::stderr().flush();
-        let mut ans = String::new();
-        std::io::stdin().read_line(&mut ans)?;
-        if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            let desktop = install_linux_desktop_entry(&apps_dir, &bin_path, Some(&agent_cmd))?;
-            println!("  ✅ Installed desktop launcher: {}", desktop.display());
-        }
+    eprint!("4b) Add clickable 'VibeBridge Voice' launcher to your desktop/app menu? [y/N]: ");
+    let _ = std::io::stderr().flush();
+    let mut ans = String::new();
+    std::io::stdin().read_line(&mut ans)?;
+    if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        let launcher = install_platform_launcher(&bin_path, Some(&agent_cmd))?;
+        println!("  ✅ Installed desktop launcher: {}", launcher.display());
     }
 
     println!();
@@ -698,13 +864,67 @@ pub async fn run_setup_wizard(opts: SetupCliOptions) -> Result<()> {
     Ok(())
 }
 
+/// Cross-platform hidden secret line reader using `crossterm` raw mode on TTYs (Linux, macOS, Windows)
+/// so pasted API keys never echo to terminal scrollback. Falls back to normal `read_line` when piped.
+pub fn read_secret_line_hidden() -> Result<String> {
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        return Ok(line);
+    }
+
+    struct RawGuard;
+    impl Drop for RawGuard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+        }
+    }
+
+    if enable_raw_mode().is_err() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        return Ok(line);
+    }
+    let _guard = RawGuard;
+    let mut buf = String::new();
+
+    loop {
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Enter => break,
+                KeyCode::Esc => {
+                    buf.clear();
+                    break;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    buf.clear();
+                    break;
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) => {
+                    buf.push(c);
+                }
+                _ => {}
+            },
+            Event::Paste(text) => {
+                for c in text.chars() {
+                    if c != '\r' && c != '\n' {
+                        buf.push(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(buf)
+}
+
 fn prompt_secret_to_env(config_dir: Option<&Path>, env_key: &str, label: &str) -> Result<()> {
     eprint!("Paste {label} (input hidden, Enter to skip): ");
     let _ = std::io::stderr().flush();
-    let _guard = EchoSuppressGuard::new();
-    let mut raw = String::new();
-    std::io::stdin().read_line(&mut raw)?;
-    drop(_guard);
+    let raw = read_secret_line_hidden()?;
     eprintln!();
 
     let val = raw.trim();
@@ -719,36 +939,6 @@ fn prompt_secret_to_env(config_dir: Option<&Path>, env_key: &str, label: &str) -
         path.display()
     );
     Ok(())
-}
-
-struct EchoSuppressGuard {
-    restore: bool,
-}
-
-impl EchoSuppressGuard {
-    fn new() -> Self {
-        #[cfg(unix)]
-        {
-            use std::io::IsTerminal;
-            if std::io::stdin().is_terminal() {
-                let ok = std::process::Command::new("stty")
-                    .arg("-echo")
-                    .status()
-                    .is_ok_and(|s| s.success());
-                return Self { restore: ok };
-            }
-        }
-        Self { restore: false }
-    }
-}
-
-impl Drop for EchoSuppressGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if self.restore {
-            let _ = std::process::Command::new("stty").arg("echo").status();
-        }
-    }
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -830,5 +1020,38 @@ mod tests {
         assert!(!harnesses.is_empty());
         assert_eq!(harnesses[0].id, "agy");
         assert!(harnesses[0].headline);
+    }
+
+    #[test]
+    fn macos_app_bundle_writes_plist_and_executable_launcher() {
+        let dir = TempDir::new().unwrap();
+        let app = install_macos_app_bundle(
+            dir.path(),
+            Path::new("/Users/dev/.local/bin/vibebridge"),
+            Some(&["agy".into(), "acp".into(), "--disable-telemetry".into()]),
+        )
+        .unwrap();
+        assert_eq!(app.file_name().unwrap(), "VibeBridge Voice.app");
+        let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+        assert!(plist.contains("NSMicrophoneUsageDescription"));
+        assert!(plist.contains("VibeBridge Voice"));
+        let exec = std::fs::read_to_string(app.join("Contents/MacOS/vibebridge-launcher")).unwrap();
+        assert!(exec.contains("voice start --overlay"));
+        assert!(exec.contains("'agy' 'acp' '--disable-telemetry'"));
+    }
+
+    #[test]
+    fn windows_start_menu_launcher_writes_cmd_script() {
+        let dir = TempDir::new().unwrap();
+        let cmd = install_windows_start_menu_launcher(
+            dir.path(),
+            Path::new(r"C:\Users\dev\AppData\Local\VibeBridge\bin\vibebridge.exe"),
+            Some(&["agy".into(), "acp".into(), "--disable-telemetry".into()]),
+        )
+        .unwrap();
+        assert_eq!(cmd.file_name().unwrap(), "VibeBridge Voice.cmd");
+        let text = std::fs::read_to_string(&cmd).unwrap();
+        assert!(text.contains("@echo off"));
+        assert!(text.contains("voice start --overlay -- agy acp --disable-telemetry"));
     }
 }

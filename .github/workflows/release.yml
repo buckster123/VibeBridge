@@ -13,9 +13,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-linux-x86_64:
-    name: Build Linux x86_64 Release
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_name: vibebridge
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            bin_name: vibebridge
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+            bin_name: vibebridge.exe
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -26,32 +42,64 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p vibebridge-cli
 
-      - name: Package tarball & SHA-256
+      - name: Package Unix tarball & SHA-256
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           mkdir -p dist/stage
-          cp target/release/vibebridge dist/stage/vibebridge
-          strip dist/stage/vibebridge || true
-          chmod 0755 dist/stage/vibebridge
+          cp "target/release/${{ matrix.bin_name }}" "dist/stage/${{ matrix.bin_name }}"
+          strip "dist/stage/${{ matrix.bin_name }}" || true
+          chmod 0755 "dist/stage/${{ matrix.bin_name }}"
           cp README.md LICENSE dist/stage/
-          ASSET="vibebridge-x86_64-unknown-linux-gnu.tar.gz"
-          tar -C dist/stage -czf "dist/${ASSET}" vibebridge README.md LICENSE
-          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          ASSET="vibebridge-${{ matrix.target }}.tar.gz"
+          tar -C dist/stage -czf "dist/${ASSET}" "${{ matrix.bin_name }}" README.md LICENSE
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          else
+            (cd dist && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
+          fi
           ls -lh dist/
           cat "dist/${ASSET}.sha256"
 
-      - name: Upload workflow artifact
+      - name: Package Windows zip & SHA-256
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/stage -Force | Out-Null
+          Copy-Item "target/release/${{ matrix.bin_name }}" "dist/stage/${{ matrix.bin_name }}"
+          Copy-Item README.md, LICENSE dist/stage/
+          $Asset = "vibebridge-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/$Asset" -Force
+          $Hash = (Get-FileHash -Path "dist/$Asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$Hash  $Asset" | Out-File -FilePath "dist/$Asset.sha256" -Encoding ascii -NoNewline
+          Get-ChildItem dist/
+          Get-Content "dist/$Asset.sha256"
+
+      - name: Upload target artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vibebridge-x86_64-unknown-linux-gnu
+          name: release-${{ matrix.target }}
           path: |
-            dist/vibebridge-x86_64-unknown-linux-gnu.tar.gz
-            dist/vibebridge-x86_64-unknown-linux-gnu.tar.gz.sha256
+            dist/vibebridge-${{ matrix.target }}.${{ matrix.archive_ext }}
+            dist/vibebridge-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify collected assets
+        run: ls -lh release-assets/
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            dist/vibebridge-x86_64-unknown-linux-gnu.tar.gz
-            dist/vibebridge-x86_64-unknown-linux-gnu.tar.gz.sha256
+          files: release-assets/*

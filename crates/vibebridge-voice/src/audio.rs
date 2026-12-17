@@ -1,8 +1,10 @@
-//! Cross-platform audio capture/playback transport (`16 kHz` PCM16 in / `24 kHz` PCM16 out)
-//! with native Linux PipeWire (`pw-record` / `pw-play`), ALSA (`arecord` / `aplay`) fallback,
-//! `<20ms` instant playback kill on barge-in, WAV encoding, and honest device listing.
+//! Cross-platform audio capture/playback transport (`16 kHz` PCM16 in / `24 kHz` PCM16 out):
+//! - **Linux:** Native PipeWire (`pw-record` / `pw-play` + automatic AMD DMIC DC-rail healing) and ALSA (`arecord` / `aplay`) fallback (zero C build deps).
+//! - **macOS & Windows:** Native CoreAudio / WASAPI via `cpal` (`#[cfg(not(target_os = "linux"))]`) with `<10ms` ring-buffer flush on barge-in.
 
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
+use crate::hardware::command_exists;
+use anyhow::{Context, Result};
 use std::process::{Command, Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
@@ -22,19 +24,29 @@ pub const CAPTURE_FRAME_BYTES: usize = 640;
 pub enum AudioBackendKind {
     PipeWire,
     Alsa,
+    /// Native OS audio via `cpal` (CoreAudio on macOS, WASAPI on Windows).
+    NativeCpal,
 }
 
 impl AudioBackendKind {
-    /// Auto-detects the best local audio backend (prefers PipeWire on modern Linux desktops).
+    /// Auto-detects the best local audio backend (PipeWire/ALSA on Linux; native CoreAudio/WASAPI via `cpal` on macOS/Windows).
     pub fn detect() -> Result<Self> {
-        if has_bin("pw-record") && has_bin("pw-play") {
-            Ok(Self::PipeWire)
-        } else if has_bin("arecord") && has_bin("aplay") {
-            Ok(Self::Alsa)
-        } else {
-            bail!(
-                "no local audio CLI found (install `pipewire-utils` for pw-record/pw-play or `alsa-utils` for arecord/aplay)"
-            )
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self::NativeCpal)
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if has_bin("pw-record") && has_bin("pw-play") {
+                Ok(Self::PipeWire)
+            } else if has_bin("arecord") && has_bin("aplay") {
+                Ok(Self::Alsa)
+            } else {
+                anyhow::bail!(
+                    "no local audio CLI found (install `pipewire-utils` for pw-record/pw-play or `alsa-utils` for arecord/aplay)"
+                )
+            }
         }
     }
 
@@ -43,19 +55,42 @@ impl AudioBackendKind {
         match self {
             Self::PipeWire => "pipewire",
             Self::Alsa => "alsa",
+            Self::NativeCpal => "cpal",
         }
     }
 }
 
+enum MicDriver {
+    Subprocess(Box<Child>),
+    #[cfg(not(target_os = "linux"))]
+    NativeCpal {
+        stop_tx: Option<std::sync::mpsc::Sender<()>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    },
+}
+
 /// Active continuous microphone capture stream emitting 20ms (`640`-byte) 16 kHz mono PCM16 frames.
 pub struct MicCaptureStream {
-    child: Child,
+    driver: MicDriver,
     pub rx: mpsc::Receiver<Vec<u8>>,
 }
 
 impl MicCaptureStream {
-    /// Spawns native PipeWire (`pw-record`) or ALSA (`arecord`) capture streaming raw 16 kHz mono s16le PCM.
+    /// Starts continuous 16 kHz mono s16le PCM capture via PipeWire/ALSA (Linux) or CoreAudio/WASAPI (`cpal`).
     pub fn start(backend: AudioBackendKind, device: Option<&str>) -> Result<Self> {
+        if backend == AudioBackendKind::NativeCpal {
+            #[cfg(not(target_os = "linux"))]
+            {
+                return cpal_native::start_cpal_mic(device);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                anyhow::bail!(
+                    "NativeCpal backend is only used on macOS/Windows; use PipeWire or ALSA on Linux"
+                );
+            }
+        }
+
         let mut cmd = match backend {
             AudioBackendKind::PipeWire => {
                 let mut c = TokioCommand::new("pw-record");
@@ -92,6 +127,7 @@ impl MicCaptureStream {
                 }
                 c
             }
+            AudioBackendKind::NativeCpal => unreachable!("handled above"),
         };
 
         cmd.stdin(Stdio::null())
@@ -117,12 +153,42 @@ impl MicCaptureStream {
             }
         });
 
-        Ok(Self { child, rx })
+        Ok(Self {
+            driver: MicDriver::Subprocess(Box::new(child)),
+            rx,
+        })
     }
 
-    /// Cleanly terminates the mic capture subprocess.
+    /// Cleanly terminates the mic capture stream or subprocess.
     pub async fn stop(&mut self) {
-        let _ = self.child.kill().await;
+        match &mut self.driver {
+            MicDriver::Subprocess(child) => {
+                let _ = child.kill().await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            MicDriver::NativeCpal { stop_tx, join } => {
+                if let Some(tx) = stop_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(handle) = join.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MicCaptureStream {
+    fn drop(&mut self) {
+        #[cfg(not(target_os = "linux"))]
+        if let MicDriver::NativeCpal { stop_tx, join } = &mut self.driver {
+            if let Some(tx) = stop_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = join.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -133,6 +199,8 @@ pub struct InterruptibleSpeaker {
     device: Option<String>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    #[cfg(not(target_os = "linux"))]
+    cpal_speaker: Option<cpal_native::CpalSpeakerHandle>,
 }
 
 impl InterruptibleSpeaker {
@@ -144,14 +212,37 @@ impl InterruptibleSpeaker {
             device,
             child: None,
             stdin: None,
+            #[cfg(not(target_os = "linux"))]
+            cpal_speaker: None,
         }
     }
 
-    /// Writes raw PCM16 mono bytes to the active speaker pipeline, spawning lazily on first chunk.
+    /// Writes raw PCM16 mono bytes to the active speaker pipeline, opening lazily on first chunk.
     pub async fn write_pcm(&mut self, pcm: &[u8]) -> Result<()> {
         if pcm.is_empty() {
             return Ok(());
         }
+        if self.backend == AudioBackendKind::NativeCpal {
+            #[cfg(not(target_os = "linux"))]
+            {
+                if self.cpal_speaker.is_none() {
+                    self.cpal_speaker = Some(cpal_native::CpalSpeakerHandle::start(
+                        self.device.as_deref(),
+                    )?);
+                }
+                if let Some(ref spk) = self.cpal_speaker {
+                    spk.push_pcm16(pcm, self.sample_rate);
+                }
+                return Ok(());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                anyhow::bail!(
+                    "NativeCpal backend is only used on macOS/Windows; use PipeWire or ALSA on Linux"
+                );
+            }
+        }
+
         if self.stdin.is_none() {
             self.spawn_player()?;
         }
@@ -164,8 +255,12 @@ impl InterruptibleSpeaker {
         Ok(())
     }
 
-    /// Immediately kills the playback sink process so queued audio cuts off in `<20ms` on barge-in!
+    /// Immediately flushes queued speaker audio (`<20ms` cut on PipeWire/ALSA, `<10ms` ring clear on CoreAudio/WASAPI)!
     pub async fn flush(&mut self) {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(ref spk) = self.cpal_speaker {
+            spk.clear();
+        }
         self.stdin.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
@@ -210,6 +305,7 @@ impl InterruptibleSpeaker {
                 }
                 c
             }
+            AudioBackendKind::NativeCpal => unreachable!("handled in write_pcm"),
         };
 
         cmd.stdin(Stdio::piped())
@@ -501,73 +597,439 @@ pub async fn select_healthy_capture_device(
     }
 }
 
-/// Enumerates visible audio capture & playback devices (`wpctl status` on PipeWire, fallback `arecord -l`).
+/// Enumerates visible audio capture & playback devices (PipeWire/ALSA on Linux; CoreAudio/WASAPI via `cpal` on macOS/Windows).
 pub fn list_audio_devices_report() -> String {
-    if let Ok(out) = Command::new("wpctl").arg("status").output()
-        && out.status.success()
+    #[cfg(not(target_os = "linux"))]
     {
-        let full = String::from_utf8_lossy(&out.stdout);
-        // Extract just the Audio section (Sinks + Sources) for crisp readability.
-        let mut lines = Vec::new();
-        let mut in_audio = false;
-        for line in full.lines() {
-            if line.starts_with("Audio") {
-                in_audio = true;
-            } else if in_audio
-                && !line.starts_with(' ')
-                && !line.starts_with('├')
-                && !line.starts_with('└')
-                && !line.starts_with('│')
-                && !line.is_empty()
-            {
-                break;
+        cpal_native::list_cpal_devices_report()
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("wpctl").arg("status").output()
+            && out.status.success()
+        {
+            let full = String::from_utf8_lossy(&out.stdout);
+            // Extract just the Audio section (Sinks + Sources) for crisp readability.
+            let mut lines = Vec::new();
+            let mut in_audio = false;
+            for line in full.lines() {
+                if line.starts_with("Audio") {
+                    in_audio = true;
+                } else if in_audio
+                    && !line.starts_with(' ')
+                    && !line.starts_with('├')
+                    && !line.starts_with('└')
+                    && !line.starts_with('│')
+                    && !line.is_empty()
+                {
+                    break;
+                }
+                if in_audio {
+                    lines.push(line);
+                }
             }
-            if in_audio {
-                lines.push(line);
+            if !lines.is_empty() {
+                let mut report = format!(
+                    "PipeWire Audio Devices (`wpctl status`):\n{}",
+                    lines.join("\n")
+                );
+                let sources = probe_pipewire_audio_sources();
+                if !sources.is_empty() {
+                    report.push_str(
+                        "\n\nCopy-paste `--capture-device` targets (PipeWire node.name):\n",
+                    );
+                    for src in sources {
+                        let marker = if src.is_default {
+                            "* (default)"
+                        } else {
+                            "           "
+                        };
+                        report.push_str(&format!(
+                            "  {} {:>3}. {}  ->  --capture-device {}\n",
+                            marker, src.id, src.description, src.node_name
+                        ));
+                    }
+                }
+                return report;
             }
         }
-        if !lines.is_empty() {
-            let mut report = format!(
-                "PipeWire Audio Devices (`wpctl status`):\n{}",
-                lines.join("\n")
+
+        if let Ok(out) = Command::new("arecord").arg("-l").output()
+            && out.status.success()
+        {
+            return format!(
+                "ALSA Capture Devices (`arecord -l`):\n{}",
+                String::from_utf8_lossy(&out.stdout).trim()
             );
-            let sources = probe_pipewire_audio_sources();
-            if !sources.is_empty() {
-                report
-                    .push_str("\n\nCopy-paste `--capture-device` targets (PipeWire node.name):\n");
-                for src in sources {
-                    let marker = if src.is_default {
+        }
+
+        "No PipeWire (`wpctl`) or ALSA (`arecord`) device listing tool found on PATH.".to_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_bin(name: &str) -> bool {
+    command_exists(name)
+}
+
+#[cfg(not(target_os = "linux"))]
+mod cpal_native {
+    use super::{
+        CAPTURE_FRAME_BYTES, CAPTURE_SAMPLE_RATE, MicCaptureStream, MicDriver, downmix_to_mono,
+        resample_pcm16_mono,
+    };
+    use anyhow::{Context, Result, anyhow, bail};
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    pub(super) fn start_cpal_mic(device_filter: Option<&str>) -> Result<MicCaptureStream> {
+        let filter_owned = device_filter.map(str::to_string);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        let join = std::thread::Builder::new()
+            .name("vibebridge-cpal-mic".into())
+            .spawn(move || {
+                let init_res = (|| -> Result<cpal::Stream> {
+                    let host = cpal::default_host();
+                    let device = select_input_device(&host, filter_owned.as_deref())?;
+                    let supported = device
+                        .default_input_config()
+                        .context("failed to query default mic audio config")?;
+                    let channels = usize::from(supported.channels()).max(1);
+                    let src_rate = supported.sample_rate();
+                    let format = supported.sample_format();
+                    let cfg: StreamConfig = supported.into();
+
+                    let stream = match format {
+                        SampleFormat::F32 => {
+                            build_input::<f32>(&device, cfg, channels, src_rate, tx)?
+                        }
+                        SampleFormat::I16 => {
+                            build_input::<i16>(&device, cfg, channels, src_rate, tx)?
+                        }
+                        SampleFormat::U16 => {
+                            build_input::<u16>(&device, cfg, channels, src_rate, tx)?
+                        }
+                        SampleFormat::I32 => {
+                            build_input::<i32>(&device, cfg, channels, src_rate, tx)?
+                        }
+                        SampleFormat::F64 => {
+                            build_input::<f64>(&device, cfg, channels, src_rate, tx)?
+                        }
+                        other => bail!("unsupported cpal input sample format: {other:?}"),
+                    };
+                    stream.play().context("failed to start cpal input stream")?;
+                    Ok(stream)
+                })();
+
+                match init_res {
+                    Ok(_stream) => {
+                        let _ = ready_tx.send(Ok(()));
+                        let _ = stop_rx.recv();
+                        // `_stream` drops cleanly on the OS audio thread that built it.
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                    }
+                }
+            })
+            .context("failed to spawn cpal mic thread")?;
+
+        ready_rx
+            .recv()
+            .map_err(|_| anyhow!("cpal mic thread exited before initializing"))??;
+
+        Ok(MicCaptureStream {
+            driver: MicDriver::NativeCpal {
+                stop_tx: Some(stop_tx),
+                join: Some(join),
+            },
+            rx,
+        })
+    }
+
+    fn build_input<T>(
+        device: &cpal::Device,
+        cfg: StreamConfig,
+        channels: usize,
+        src_rate: u32,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> Result<cpal::Stream>
+    where
+        T: SizedSample,
+        f32: FromSample<T>,
+    {
+        let mut acc: Vec<u8> = Vec::with_capacity(CAPTURE_FRAME_BYTES * 4);
+        let stream = device
+            .build_input_stream(
+                cfg,
+                move |data: &[T], _| {
+                    let floats: Vec<f32> = data.iter().map(|s| f32::from_sample(*s)).collect();
+                    let mono = downmix_to_mono(&floats, channels);
+                    let mut mono_pcm = Vec::with_capacity(mono.len() * 2);
+                    for s in mono {
+                        let clamped = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        mono_pcm.extend_from_slice(&clamped.to_le_bytes());
+                    }
+                    let resampled = resample_pcm16_mono(&mono_pcm, src_rate, CAPTURE_SAMPLE_RATE);
+                    acc.extend_from_slice(&resampled);
+                    while acc.len() >= CAPTURE_FRAME_BYTES {
+                        let frame: Vec<u8> = acc.drain(..CAPTURE_FRAME_BYTES).collect();
+                        let _ = tx.try_send(frame);
+                    }
+                },
+                |err| {
+                    tracing::warn!(%err, "cpal input audio stream error");
+                },
+                None,
+            )
+            .context("failed to build cpal input stream")?;
+        Ok(stream)
+    }
+
+    pub(super) struct CpalSpeakerHandle {
+        queue: Arc<Mutex<VecDeque<f32>>>,
+        out_sample_rate: u32,
+        stop_tx: Option<std::sync::mpsc::Sender<()>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CpalSpeakerHandle {
+        pub(super) fn start(device_filter: Option<&str>) -> Result<Self> {
+            let filter_owned = device_filter.map(str::to_string);
+            let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(48_000 * 2)));
+            let queue_thread = Arc::clone(&queue);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32>>();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+            let join = std::thread::Builder::new()
+                .name("vibebridge-cpal-speaker".into())
+                .spawn(move || {
+                    let init_res = (|| -> Result<(cpal::Stream, u32)> {
+                        let host = cpal::default_host();
+                        let device = select_output_device(&host, filter_owned.as_deref())?;
+                        let supported = device
+                            .default_output_config()
+                            .context("failed to query default speaker audio config")?;
+                        let channels = usize::from(supported.channels()).max(1);
+                        let out_rate = supported.sample_rate();
+                        let format = supported.sample_format();
+                        let cfg: StreamConfig = supported.into();
+
+                        let stream = match format {
+                            SampleFormat::F32 => {
+                                build_output::<f32>(&device, cfg, channels, queue_thread)?
+                            }
+                            SampleFormat::I16 => {
+                                build_output::<i16>(&device, cfg, channels, queue_thread)?
+                            }
+                            SampleFormat::U16 => {
+                                build_output::<u16>(&device, cfg, channels, queue_thread)?
+                            }
+                            SampleFormat::I32 => {
+                                build_output::<i32>(&device, cfg, channels, queue_thread)?
+                            }
+                            SampleFormat::F64 => {
+                                build_output::<f64>(&device, cfg, channels, queue_thread)?
+                            }
+                            other => bail!("unsupported cpal output sample format: {other:?}"),
+                        };
+                        stream
+                            .play()
+                            .context("failed to start cpal output stream")?;
+                        Ok((stream, out_rate))
+                    })();
+
+                    match init_res {
+                        Ok((_stream, out_rate)) => {
+                            let _ = ready_tx.send(Ok(out_rate));
+                            let _ = stop_rx.recv();
+                        }
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                        }
+                    }
+                })
+                .context("failed to spawn cpal speaker thread")?;
+
+            let out_sample_rate = ready_rx
+                .recv()
+                .map_err(|_| anyhow!("cpal speaker thread exited before initializing"))??;
+
+            Ok(Self {
+                queue,
+                out_sample_rate,
+                stop_tx: Some(stop_tx),
+                join: Some(join),
+            })
+        }
+
+        pub(super) fn push_pcm16(&self, pcm16: &[u8], src_rate: u32) {
+            let resampled = resample_pcm16_mono(pcm16, src_rate, self.out_sample_rate);
+            let (chunks, _) = resampled.as_chunks::<2>();
+            let max_buffered = (self.out_sample_rate as usize).saturating_mul(10);
+            if let Ok(mut q) = self.queue.lock() {
+                for c in chunks {
+                    if q.len() >= max_buffered {
+                        q.pop_front();
+                    }
+                    q.push_back(f32::from(i16::from_le_bytes(*c)) / 32768.0);
+                }
+            }
+        }
+
+        pub(super) fn clear(&self) {
+            if let Ok(mut q) = self.queue.lock() {
+                q.clear();
+            }
+        }
+    }
+
+    impl Drop for CpalSpeakerHandle {
+        fn drop(&mut self) {
+            self.clear();
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn build_output<T>(
+        device: &cpal::Device,
+        cfg: StreamConfig,
+        channels: usize,
+        queue: Arc<Mutex<VecDeque<f32>>>,
+    ) -> Result<cpal::Stream>
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let stream = device
+            .build_output_stream(
+                cfg,
+                move |data: &mut [T], _| {
+                    let mut q = match queue.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    for frame in data.chunks_mut(channels) {
+                        let sample = q.pop_front().unwrap_or(0.0);
+                        let converted = T::from_sample(sample);
+                        for slot in frame {
+                            *slot = converted;
+                        }
+                    }
+                },
+                |err| {
+                    tracing::warn!(%err, "cpal output audio stream error");
+                },
+                None,
+            )
+            .context("failed to build cpal output stream")?;
+        Ok(stream)
+    }
+
+    fn select_input_device(host: &cpal::Host, filter: Option<&str>) -> Result<cpal::Device> {
+        if let Some(needle) = filter {
+            let lower = needle.to_ascii_lowercase();
+            if let Ok(devices) = host.input_devices() {
+                for dev in devices {
+                    if dev.to_string().to_ascii_lowercase().contains(&lower) {
+                        return Ok(dev);
+                    }
+                }
+            }
+            bail!("no native input audio device matched \"{needle}\"");
+        }
+        host.default_input_device()
+            .ok_or_else(|| anyhow!("no default microphone detected on this system"))
+    }
+
+    fn select_output_device(host: &cpal::Host, filter: Option<&str>) -> Result<cpal::Device> {
+        if let Some(needle) = filter {
+            let lower = needle.to_ascii_lowercase();
+            if let Ok(devices) = host.output_devices() {
+                for dev in devices {
+                    if dev.to_string().to_ascii_lowercase().contains(&lower) {
+                        return Ok(dev);
+                    }
+                }
+            }
+            bail!("no native output audio device matched \"{needle}\"");
+        }
+        host.default_output_device()
+            .ok_or_else(|| anyhow!("no default speaker detected on this system"))
+    }
+
+    pub(super) fn list_cpal_devices_report() -> String {
+        let host = cpal::default_host();
+        let host_label = if cfg!(target_os = "macos") {
+            "CoreAudio (macOS native)"
+        } else if cfg!(windows) {
+            "WASAPI (Windows native)"
+        } else {
+            "Native OS Audio (cpal)"
+        };
+
+        let mut report = format!("{host_label} Audio Devices:\n\nInput Microphones:\n");
+        let default_in = host.default_input_device().map(|d| d.to_string());
+        match host.input_devices() {
+            Ok(devs) => {
+                let mut count = 0usize;
+                for dev in devs {
+                    count += 1;
+                    let name = dev.to_string();
+                    let marker = if default_in.as_deref() == Some(name.as_str()) {
                         "* (default)"
                     } else {
                         "           "
                     };
                     report.push_str(&format!(
-                        "  {} {:>3}. {}  ->  --capture-device {}\n",
-                        marker, src.id, src.description, src.node_name
+                        "  {marker} {name}  ->  --capture-device \"{name}\"\n"
                     ));
                 }
+                if count == 0 {
+                    report.push_str("  (no microphones detected)\n");
+                }
             }
-            return report;
+            Err(err) => {
+                report.push_str(&format!("  (failed to enumerate input devices: {err})\n"));
+            }
         }
+
+        report.push_str("\nOutput Speakers:\n");
+        let default_out = host.default_output_device().map(|d| d.to_string());
+        match host.output_devices() {
+            Ok(devs) => {
+                let mut count = 0usize;
+                for dev in devs {
+                    count += 1;
+                    let name = dev.to_string();
+                    let marker = if default_out.as_deref() == Some(name.as_str()) {
+                        "* (default)"
+                    } else {
+                        "           "
+                    };
+                    report.push_str(&format!("  {marker} {name}\n"));
+                }
+                if count == 0 {
+                    report.push_str("  (no speakers detected)\n");
+                }
+            }
+            Err(err) => {
+                report.push_str(&format!("  (failed to enumerate output devices: {err})\n"));
+            }
+        }
+        report
     }
-
-    if let Ok(out) = Command::new("arecord").arg("-l").output()
-        && out.status.success()
-    {
-        return format!(
-            "ALSA Capture Devices (`arecord -l`):\n{}",
-            String::from_utf8_lossy(&out.stdout).trim()
-        );
-    }
-
-    "No PipeWire (`wpctl`) or ALSA (`arecord`) device listing tool found on PATH.".to_string()
-}
-
-fn has_bin(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 /// Linearly resamples mono little-endian `s16le` PCM between sample rates (e.g. 16 kHz -> 24 kHz

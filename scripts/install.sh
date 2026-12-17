@@ -1,10 +1,10 @@
 #!/usr/bin/env sh
-# VibeBridge — Boomer-Proof 1-Line Installer (Linux x86_64)
+# VibeBridge — Boomer-Proof 1-Line Installer (Linux x86_64 & macOS Apple Silicon)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/buckster123/VibeBridge/main/scripts/install.sh | sh
 #
 # Optional environment overrides:
-#   VIBEBRIDGE_VERSION=v0.4.0      Pin a specific release tag (default: latest)
+#   VIBEBRIDGE_VERSION=v0.5.0      Pin a specific release tag (default: latest)
 #   VIBEBRIDGE_INSTALL_DIR=...     Destination directory (default: $HOME/.local/bin)
 #   VIBEBRIDGE_SKIP_SETUP=1        Skip launching `vibebridge setup` after install
 
@@ -81,14 +81,17 @@ main() {
         Linux:x86_64|Linux:amd64)
             TARGET="x86_64-unknown-linux-gnu"
             ;;
+        Darwin:arm64|Darwin:aarch64)
+            TARGET="aarch64-apple-darwin"
+            ;;
         *)
             say "Detected platform: ${OS} (${ARCH})"
             say ""
-            say "Prebuilt binaries currently ship for Linux x86_64."
-            say "Native macOS (Apple Silicon) & Windows 11 builds + CoreAudio/WASAPI"
-            say "are scheduled next in VibeBridge v0.5 (Slice S9)!"
+            say "Prebuilt binaries currently ship for Linux x86_64, macOS Apple Silicon (arm64), and Windows 11 x64."
+            say "On Windows PowerShell, run:"
+            say "  irm https://raw.githubusercontent.com/${REPO}/main/scripts/install.ps1 | iex"
             say ""
-            say "You can already build VibeBridge from source right now with Rust:"
+            say "On other Unix architectures (e.g. Linux ARM64 or Intel Mac), build directly from source with Rust:"
             say "  cargo install --git https://github.com/${REPO} vibebridge-cli"
             if ! command -v cargo >/dev/null 2>&1; then
                 say "  (Install Rust first from https://rustup.rs)"
@@ -116,7 +119,7 @@ main() {
     if ! download "${BASE_URL}/${ASSET}" "$ARCHIVE"; then
         say ""
         warn "Could not download prebuilt release ${BASE_URL}/${ASSET}."
-        say "If no tagged release exists yet or you are offline, build directly from source:"
+        say "If this platform binary is not yet attached to ${VERSION} or you are offline, build from source:"
         say "  cargo install --git https://github.com/${REPO} vibebridge-cli"
         exit 1
     fi
@@ -141,15 +144,22 @@ main() {
     say "✅ Installed VibeBridge to ${INSTALLED_BIN}"
     say ""
 
-    # Honest system dependency check (NEVER runs sudo silently!).
+    # Honest system dependency checks (NEVER runs sudo silently!).
     if ! command -v git >/dev/null 2>&1; then
         warn "'git' was not found on PATH — Shadow Git checkpoints require git."
-        say "  Ubuntu/Debian: sudo apt install git"
+        if [ "$OS" = "Darwin" ]; then
+            say "  macOS: xcode-select --install"
+        else
+            say "  Ubuntu/Debian: sudo apt install git"
+        fi
     fi
-    if ! command -v pw-record >/dev/null 2>&1 && ! command -v arecord >/dev/null 2>&1; then
-        warn "Neither PipeWire ('pw-record') nor ALSA ('arecord') CLI tools were found."
-        say "  For live voice mode on Ubuntu/Debian: sudo apt install pipewire-utils"
-        say "  (Text ACP wrapping via 'vibebridge wrap -- agy acp' still works with zero audio tools!)"
+
+    if [ "$OS" = "Linux" ]; then
+        if ! command -v pw-record >/dev/null 2>&1 && ! command -v arecord >/dev/null 2>&1; then
+            warn "Neither PipeWire ('pw-record') nor ALSA ('arecord') CLI tools were found."
+            say "  For live voice mode on Ubuntu/Debian: sudo apt install pipewire-utils"
+            say "  (Text ACP wrapping via 'vibebridge wrap -- agy acp' still works with zero audio tools!)"
+        fi
     fi
 
     case ":${PATH:-}:" in
@@ -158,8 +168,13 @@ main() {
         *)
             say ""
             say "NOTE: ${INSTALL_DIR} is not in your current PATH."
-            say "Add it once so you can run 'vibebridge' from any terminal:"
-            say "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && export PATH=\"\$HOME/.local/bin:\$PATH\""
+            if [ "$OS" = "Darwin" ]; then
+                say "Add it once for zsh so you can run 'vibebridge' from any terminal:"
+                say "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && export PATH=\"\$HOME/.local/bin:\$PATH\""
+            else
+                say "Add it once so you can run 'vibebridge' from any terminal:"
+                say "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && export PATH=\"\$HOME/.local/bin:\$PATH\""
+            fi
             ;;
     esac
 

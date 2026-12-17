@@ -75,35 +75,84 @@ impl std::fmt::Debug for Ledger {
     }
 }
 
-/// Resolves the default directory for `ledger.db` honoring `VIBEBRIDGE_DATA_DIR` ->
-/// `XDG_DATA_HOME/vibebridge` -> `$HOME/.local/share/vibebridge`.
+/// Resolves the default directory for `ledger.db` honoring `VIBEBRIDGE_DATA_DIR` first,
+/// then OS-canonical locations:
+/// - Linux: `XDG_DATA_HOME/vibebridge` -> `$HOME/.local/share/vibebridge`
+/// - macOS: `XDG_DATA_HOME/vibebridge` -> `$HOME/Library/Application Support/vibebridge`
+/// - Windows: `%LOCALAPPDATA%\vibebridge` -> `%APPDATA%\vibebridge` -> `%USERPROFILE%\.local\share\vibebridge`
 pub fn default_data_dir() -> Result<PathBuf> {
     if let Ok(explicit) = std::env::var("VIBEBRIDGE_DATA_DIR")
         && !explicit.trim().is_empty()
     {
         return Ok(PathBuf::from(explicit));
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
+
+    #[cfg(windows)]
     {
-        return Ok(PathBuf::from(xdg).join("vibebridge"));
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return Ok(PathBuf::from(local).join("vibebridge"));
+        }
+        if let Ok(roaming) = std::env::var("APPDATA")
+            && !roaming.trim().is_empty()
+        {
+            return Ok(PathBuf::from(roaming).join("vibebridge"));
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE")
+            && !profile.trim().is_empty()
+        {
+            return Ok(PathBuf::from(profile)
+                .join(".local")
+                .join("share")
+                .join("vibebridge"));
+        }
+        anyhow::bail!(
+            "could not determine VibeBridge data dir (set VIBEBRIDGE_DATA_DIR, LOCALAPPDATA, or USERPROFILE)"
+        )
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+
+    #[cfg(target_os = "macos")]
     {
-        return Ok(PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("vibebridge"));
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("vibebridge"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Ok(PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("vibebridge"));
+        }
+        anyhow::bail!("could not determine VibeBridge data dir (set VIBEBRIDGE_DATA_DIR or HOME)")
     }
-    anyhow::bail!("could not determine VibeBridge data dir (set VIBEBRIDGE_DATA_DIR or HOME)")
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("vibebridge"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Ok(PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("vibebridge"));
+        }
+        anyhow::bail!("could not determine VibeBridge data dir (set VIBEBRIDGE_DATA_DIR or HOME)")
+    }
 }
 
 /// Computes a stable, compact FNV-1a 64-bit hex workspace identifier for scoping personal slang.
 #[must_use]
 pub fn workspace_hash(workspace_root: &Path) -> String {
-    let normalized = workspace_root
-        .canonicalize()
+    let normalized = crate::radar::canonicalize_clean(workspace_root)
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     let bytes = normalized.to_string_lossy();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
