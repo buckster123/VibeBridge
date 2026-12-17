@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use vibebridge_cli::proxy::{VibeBridgeProxyConfig, run_proxy, run_wrap};
+use vibebridge_cli::voice_session::{VoiceStartOptions, run_voice_start};
 use vibebridge_core::checkpoint::CheckpointManager;
 use vibebridge_core::config::{CheckpointPolicy, ProviderKind, ProxyMode, TranspilerConfig};
 use vibebridge_core::ledger::{Ledger, workspace_hash};
@@ -16,7 +17,10 @@ use vibebridge_core::transpiler::{
     render_worker_markdown,
 };
 use vibebridge_voice::audio::list_audio_devices_report;
-use vibebridge_voice::env::{VoiceKeyStore, newcomer_onboarding_guide, save_env_key};
+use vibebridge_voice::duplex::{DEFAULT_GRACE_WINDOW_MS, DEFAULT_SILENCE_TAIL_MS};
+use vibebridge_voice::env::{
+    VoiceBackendKind, VoiceKeyStore, newcomer_onboarding_guide, save_env_key,
+};
 use vibebridge_voice::hardware::HardwareProfile;
 
 #[derive(Debug, Parser)]
@@ -127,7 +131,7 @@ enum Command {
     Vocab,
     /// List compiled-in Tier 1 domain packs.
     ListPacks,
-    /// Full-duplex voice companion diagnostics, hardware probe, device listing, and boomer-proof setup.
+    /// Full-duplex voice companion (`start`, `doctor`, `devices`, `setup`).
     Voice {
         /// Override VibeBridge config directory holding `env` (defaults to `~/.config/vibebridge`).
         #[arg(long, env = "VIBEBRIDGE_CONFIG_DIR")]
@@ -139,6 +143,49 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum VoiceAction {
+    /// Start a live full-duplex voice coding session wrapping a downstream ACP agent (`-- agy acp`).
+    #[command(visible_aliases = ["live", "run"])]
+    Start {
+        /// Voice backend lane (omit for hardware/key auto-select: gemini-live | grok-live | openai-realtime | local | local-duplex-ws).
+        #[arg(long, env = "VIBEBRIDGE_VOICE_BACKEND")]
+        voice_backend: Option<VoiceBackendKind>,
+        /// Voice model override (e.g. gemini-3.1-flash-live-preview, grok-voice-latest, gpt-realtime).
+        #[arg(long, env = "VIBEBRIDGE_VOICE_MODEL")]
+        voice_model: Option<String>,
+        /// Voice persona override (e.g. Puck, Aoede, eve, rex, alloy, af_heart).
+        #[arg(long, env = "VIBEBRIDGE_VOICE_NAME")]
+        voice: Option<String>,
+        /// Interruptible staging grace window in ms before dispatching local spoken prompts (0 = instant).
+        #[arg(long, default_value_t = DEFAULT_GRACE_WINDOW_MS)]
+        grace_ms: u64,
+        /// Silence tail in ms required before local VAD ends a spoken utterance.
+        #[arg(long, default_value_t = DEFAULT_SILENCE_TAIL_MS)]
+        silence_tail_ms: u64,
+        /// Local VAD voice energy threshold in dBFS (default -34.0; raise to -26.0 in noisy rooms).
+        #[arg(long, default_value_t = -34.0, allow_hyphen_values = true)]
+        vad_dbfs: f32,
+        /// Optional PipeWire target or ALSA device for microphone capture.
+        #[arg(long)]
+        capture_device: Option<String>,
+        /// Optional PipeWire target or ALSA device for speaker playback.
+        #[arg(long)]
+        playback_device: Option<String>,
+        /// Workspace root passed to the ACP worker (defaults to current working directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Disable local mic/speaker subprocesses (keyboard/text-only mode for headless testing).
+        #[arg(long)]
+        no_audio: bool,
+        /// Keep mic live but mute spoken TTS output (visual Live Mirror only).
+        #[arg(long)]
+        mute_tts: bool,
+        /// Auto-approve worker tool permission prompts hands-free (guarded by Shadow Git checkpoints).
+        #[arg(long)]
+        auto_approve: bool,
+        /// Downstream ACP agent command and arguments (e.g. `-- agy acp --disable-telemetry`).
+        #[arg(required = true, last = true)]
+        agent_cmd: Vec<String>,
+    },
     /// Scan CPU, RAM, GPU/VRAM, PipeWire/ALSA, local voice sidecars, and keys to recommend the best voice lane.
     Doctor,
     /// List detected PipeWire / ALSA microphones and speakers on this machine.
@@ -231,7 +278,9 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Voice { config_dir, action } => run_voice_command(config_dir.as_deref(), action),
+        Command::Voice { config_dir, action } => {
+            run_voice_command(proxy_config, config_dir, action).await
+        }
         Command::Vocab => {
             let ledger = Ledger::open_in_dir(cli.data_dir.as_deref())?;
             let stats = ledger.stats()?;
@@ -494,11 +543,53 @@ async fn main() -> Result<()> {
     }
 }
 
-fn run_voice_command(config_dir: Option<&std::path::Path>, action: VoiceAction) -> Result<()> {
+async fn run_voice_command(
+    proxy_config: VibeBridgeProxyConfig,
+    config_dir: Option<PathBuf>,
+    action: VoiceAction,
+) -> Result<()> {
+    let config_dir_ref = config_dir.as_deref();
     match action {
+        VoiceAction::Start {
+            voice_backend,
+            voice_model,
+            voice,
+            grace_ms,
+            silence_tail_ms,
+            vad_dbfs,
+            capture_device,
+            playback_device,
+            cwd,
+            no_audio,
+            mute_tts,
+            auto_approve,
+            agent_cmd,
+        } => {
+            let root = resolve_cwd(cwd)?;
+            run_voice_start(
+                proxy_config,
+                VoiceStartOptions {
+                    config_dir,
+                    cwd: root,
+                    voice_backend,
+                    voice_model,
+                    voice_name: voice,
+                    grace_ms,
+                    silence_tail_ms,
+                    vad_threshold_dbfs: vad_dbfs,
+                    capture_device,
+                    playback_device,
+                    no_audio,
+                    mute_tts,
+                    auto_approve,
+                    agent_cmd,
+                },
+            )
+            .await
+        }
         VoiceAction::Doctor => {
             let profile = HardwareProfile::probe();
-            let keys = VoiceKeyStore::load(config_dir)?;
+            let keys = VoiceKeyStore::load(config_dir_ref)?;
             let rec = profile.recommend(&keys);
 
             println!("=== VibeBridge Voice Doctor ===");
@@ -628,7 +719,7 @@ fn run_voice_command(config_dir: Option<&std::path::Path>, action: VoiceAction) 
             let mut did_write = false;
             if gemini {
                 read_and_save_secret(
-                    config_dir,
+                    config_dir_ref,
                     "GEMINI_API_KEY",
                     "Google AI Studio API Key (https://aistudio.google.com/apikey)",
                     key_stdin,
@@ -637,7 +728,7 @@ fn run_voice_command(config_dir: Option<&std::path::Path>, action: VoiceAction) 
             }
             if xai {
                 read_and_save_secret(
-                    config_dir,
+                    config_dir_ref,
                     "XAI_API_KEY",
                     "xAI Console API Key (https://console.x.ai)",
                     key_stdin,
@@ -646,7 +737,7 @@ fn run_voice_command(config_dir: Option<&std::path::Path>, action: VoiceAction) 
             }
             if openai {
                 read_and_save_secret(
-                    config_dir,
+                    config_dir_ref,
                     "OPENAI_API_KEY",
                     "OpenAI API Key (https://platform.openai.com/api-keys)",
                     key_stdin,
@@ -654,7 +745,7 @@ fn run_voice_command(config_dir: Option<&std::path::Path>, action: VoiceAction) 
                 did_write = true;
             }
             if let Some(ws_url) = local_ws {
-                let path = save_env_key(config_dir, "VIBEBRIDGE_LOCAL_VOICE_WS", &ws_url)?;
+                let path = save_env_key(config_dir_ref, "VIBEBRIDGE_LOCAL_VOICE_WS", &ws_url)?;
                 println!(
                     "Saved VIBEBRIDGE_LOCAL_VOICE_WS to {} (chmod 0600).",
                     path.display()
