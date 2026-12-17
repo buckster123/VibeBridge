@@ -35,8 +35,12 @@ VibeBridge is a transparent, single-binary Rust meta-communication layer speakin
   3. `RollbackOnly`: pure undo ("garbanzo, undo!") restores the latest shadow snapshot locally with zero worker tokens.
   Target proxy overhead is under 400ms via compact (<1,500 token) frontline payloads and prompt-cache-friendly static system rules.
 
-- **D4 — Provider-agnostic `TranspilerBackend` trait with honest degradation and gated spend.**
-  *Why:* Users run different fast frontline models (Gemini Flash-Lite, Claude Haiku, Groq, local Ollama/vLLM, or local `ApexRouter-RS`). All LLM HTTP calls sit behind `TranspilerBackend` (`OpenAiCompatBackend`, `GeminiBackend`, `AnthropicBackend`, plus offline `MockBackend` for deterministic tests). If no backend/API key is configured, `wrap`/`proxy` either reports the missing configuration honestly via Live Mirror and falls back to `Direct` pass-through (never hangs silently or fakes a transpile), and `dry-run` returns a clear actionable error. Unit tests never make live network calls.
+- **D4 — Three-lane frontline backend (`TranspilerBackend`) with Zero-API-Key harness support & gated spend.**
+  *Why:* VibeBridge must serve newcomers/boomers on existing coding subscriptions (zero API keys, zero local GPU), local-compute builders saving subscription tokens, *and* cloud BYOK power users behind one trait:
+  1. **Lane 1 — Harness / Subscription Native (Zero-API-Key Default):** Reuses the connected ACP harness's own runtime and model via an isolated ACP side-session (`session/new` -> JSON-only `session/prompt`, zero workspace tools) or official harness CLI (`agy -p --output-format json --json-schema`), keeping the main worker session clean while staying strictly inside the official harness runtime (ToS-compliant, zero API-key fumbling, matching main-agent intelligence).
+  2. **Lane 2 — Local Compute:** OpenAI-compatible HTTP (`ApexRouter-RS` at `http://127.0.0.1:8888/v1`, Ollama `:11434`, llama.cpp/vLLM) to offload transpilation locally and save subscription limits.
+  3. **Lane 3 — Cloud BYOK APIs:** Gemini REST (`responseSchema`), OpenAI-compatible cloud, Anthropic Messages — plus offline `MockBackend` for deterministic tests.
+  If no lane is available/configured, `wrap`/`proxy` emits an honest degraded notice and passes prompts through in `Direct` mode (never hangs silently or fakes a transpile). Unit tests never fire live network calls.
 
 - **D5 — Three-tier domain & team pack precedence (`Tier 1 -> Tier 2 -> Tier 3`).**
   *Why:* Keeps team onboarding shareable in Git while keeping individual learning curves private:
@@ -47,8 +51,8 @@ VibeBridge is a transparent, single-binary Rust meta-communication layer speakin
 - **D6 — Faded Scaffolding vocabulary engine ("Rule of One").**
   *Why:* The goal is to give newcomers superpowers *and* quietly graduate them into fluency rather than keeping them dependent forever. `ledger.db` (bundled `rusqlite`) tracks each term across `unseen -> introduced -> adopted`. Pre-transpile scanning promotes any `introduced` term to `adopted` the first time the human uses it naturally (or after `mirror_count >= 4` with rising technical density). At most **one** `unseen`/`introduced` term may be glossed per turn; `adopted` terms never get "(devs call this...)" explanations.
 
-- **D7 — Non-destructive Shadow Git Checkpoints via system `git`.**
-  *Why:* Destructive experiments ("scrap it", "hallucinate on purpose", "mega cook") need 1-second `"GARBANZO — UNDO"` safety without polluting the user's real Git history or clobbering staged hunks — and must still work in plain folders where a beginner never ran `git init`. Shelling out to system `git` (with an isolated temp `GIT_INDEX_FILE`, `write-tree`, `commit-tree`, and private ref `refs/vibebridge/checkpoints/<id>`, or bare `.vibe/shadow.git` in non-git dirs) is a sanctioned exception to pure-Rust tooling because it guarantees exact `.gitignore` and stat-cache fidelity.
+- **D7 — Boomer-proof, non-destructive Shadow Git Checkpoints via system `git`.**
+  *Why:* Making vibe-coding genuinely boomer-proof means *"GARBANZO — UNDO!"* or `/undo` MUST always work after *any* turn, without polluting real Git history or clobbering staged hunks — and must still work in plain folders where a beginner never ran `git init`. Default policy is `CheckpointPolicy::AlwaysBeforeDispatch` in `Coach` mode (automatic shadow snapshot before every `Dispatch` turn, with bounded retention pruning e.g. latest 25 checkpoints) and `Smart` in `Ghost` mode (configurable via `--checkpoint always|smart|off`). Shelling out to system `git` (with isolated temp `GIT_INDEX_FILE` for *both* snapshot creation and restore, private ref `refs/vibebridge/checkpoints/<id>`, or bare `.vibe/shadow.git` in non-git dirs) is a sanctioned exception to pure-Rust tooling for exact `.gitignore` and index-isolation fidelity.
 
 - **D8 — Cancel recovery (`session/cancel`) & passive reverse breadcrumbs.**
   *Why:* Mid-flight corrections ("Wait, no — grab the ledge with hands!") fail if the proxy forgets what it just translated; stashing `AbortedTurn { raw_input, mirror_summary }` on `CancelNotification` fixes next-turn continuity. Passively tracking completed file-edit `ToolCall` / `ToolCallUpdate` events flowing `Agent -> Client` into a 3-item ring buffer (even in `Direct` mode) guarantees flipping back to `Coach` never loses track of what *"make THAT twice as bouncy"* refers to.
@@ -91,12 +95,12 @@ VibeBridge is a transparent, single-binary Rust meta-communication layer speakin
 
 ## Open questions
 
-1. **Default frontline model configuration on first run:** Should `vibebridge` auto-probe local `ApexRouter-RS` (`http://127.0.0.1:8888/v1`) / Ollama (`http://127.0.0.1:11434/v1`) when no explicit `VIBEBRIDGE_API_KEY` or config file exists, or require explicit `VIBEBRIDGE_BASE_URL` / `~/.config/vibebridge/config.toml`? (Leaning: explicit config/env first, optional `--provider` flag, and honest notice when unconfigured — never silently send prompts to an unexpected endpoint.)
-2. **Pre-turn automatic checkpoint threshold:** Should `take_safety_checkpoint` default to *every* `Dispatch` turn in `Coach` mode (ultra-safe for newcomers, sub-50ms in small repos) or only when the frontline model flags `take_safety_checkpoint = true` (or repo size exceeds a threshold)?
-3. **Pack discovery vs explicit pack selection:** Should `rage-director` be opt-in (`--pack rage-director` or `.vibe/pack.toml` `extends = ["rage-director"]`) while `gamedev` / `web-vibe` / `tools-backend` / `shaders-vfx` auto-activate from `radar.rs`? (Strong yes — `rage-director`'s `suppress_worker_yapping` & streamer macros shouldn't surprise a quiet backend dev.)
+1. **ACP side-session concurrency across harnesses:** Verify empirically during S1/S3 which downstream ACP harnesses (`agy acp`, Claude Code ACP, Gemini CLI ACP, Codex ACP) allow opening an isolated second `session/new` on the same ACP connection vs requiring a separate ephemeral process or `agy -p --json-schema` fallback, and document the compatibility matrix in `docs/gotchas.md`.
+2. **Pack discovery vs explicit pack selection:** Keep `rage-director` opt-in (`--pack rage-director` or `.vibe/pack.toml` `extends = ["rage-director"]`) while `gamedev` / `web-vibe` / `tools-backend` / `shaders-vfx` auto-activate from `radar.rs` (confirmed unless field usage suggests otherwise).
 
 ---
 
 ## Amendments
 
 - **2026-12-17** — Charter adopted from initial design drafts (`docs/plan_drafts/{1,2,3}.md`, archived in commit 0), reconciled with `agent-client-protocol` v5.9.0 / `schemars` 1.0 and `Launchpad-RS` house conventions.
+- **2026-12-17** — Amended **D4** (added Lane 1 zero-API-key harness-native ACP side-session / official harness CLI frontline alongside Local Compute and Cloud BYOK) and **D7** (locked boomer-proof `AlwaysBeforeDispatch` default checkpointing in `Coach` mode with bounded ref retention).

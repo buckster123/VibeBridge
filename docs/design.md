@@ -87,7 +87,7 @@ All messages use `agent_client_protocol::v1::schema::*` and `Proxy.v1()`. Unhand
    - **`RollbackOnly`:** Call `checkpoint_manager.restore_latest()`, stream `user_confirmation_notice` (plus restored checkpoint ID/reason, or honest "no checkpoint available" message) to `Client`, clear `aborted_turn`, complete turn locally. Downstream worker receives **zero** tokens.
    - **`Dispatch` (~90%):**
      1. If `rollback_previous_turn == true`, call `checkpoint_manager.restore_latest()` first (and include honest rollback status in Live Mirror if no snapshot existed).
-     2. If `take_safety_checkpoint == true` (or always-checkpoint policy is enabled), create a shadow snapshot (`checkpoint_manager.create_snapshot(&short_reason)`).
+     2. If checkpoint policy triggers (`AlwaysBeforeDispatch` in `Coach` mode by default, or `take_safety_checkpoint == true` in `Smart` mode), create a shadow snapshot (`checkpoint_manager.create_snapshot(&short_reason)`) and prune older refs past the retention limit (default 25).
      3. Emit the **Live Mirror** immediately toward `Client`:
         - If `supports_notices`: `SessionUpdate::Notice(...)`.
         - Otherwise: `SessionUpdate::AgentThoughtChunk` formatted as `*🪞 <live_mirror>*\n`.
@@ -307,11 +307,12 @@ Precedence: CLI flags > environment variables > `~/.config/vibebridge/config.tom
 
 | Env Var | Purpose | Default |
 |---------|---------|---------|
-| `VIBEBRIDGE_PROVIDER` | `openai-compat` \| `gemini` \| `anthropic` \| `mock` | `openai-compat` (if `BASE_URL` or `OPENAI_API_KEY`), `gemini` (if `GEMINI_API_KEY`), else unconfigured |
+| `VIBEBRIDGE_PROVIDER` | `acp-side-session` \| `harness-cli` \| `openai-compat` \| `gemini` \| `anthropic` \| `mock` | `acp-side-session` inside `wrap`/`proxy` (zero-API-key harness native), or explicit HTTP/CLI backend when configured |
 | `VIBEBRIDGE_BASE_URL` | Base URL for OpenAI-compatible provider (e.g. `http://127.0.0.1:8888/v1` for ApexRouter or `http://127.0.0.1:11434/v1` for Ollama) | none |
-| `VIBEBRIDGE_MODEL` | Frontline transpiler model ID (e.g. `gemini-2.5-flash-lite`, `gpt-4o-mini`, `qwen2.5-coder:7b`) | provider default |
-| `VIBEBRIDGE_API_KEY` | Explicit frontline API key (falls back to `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` depending on provider; optional for local endpoints) | none |
+| `VIBEBRIDGE_MODEL` | Frontline transpiler model ID (e.g. `gemini-2.5-flash-lite`, `gpt-4o-mini`, `qwen2.5-coder:7b`) | harness/provider default |
+| `VIBEBRIDGE_API_KEY` | Explicit frontline API key (falls back to `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` depending on provider; unnecessary for `acp-side-session`, `harness-cli`, or local endpoints) | none |
 | `VIBEBRIDGE_MODE` | Initial session mode: `coach` \| `ghost` \| `direct` | `coach` |
+| `VIBEBRIDGE_CHECKPOINT` | Shadow checkpoint policy: `always` \| `smart` \| `off` | `always` in `coach`, `smart` in `ghost` |
 | `VIBEBRIDGE_DATA_DIR` | Override directory for `ledger.db` | `$XDG_DATA_HOME/vibebridge` or `~/.local/share/vibebridge` |
 | `VIBEBRIDGE_LOG` | `tracing_subscriber` filter (always written to `stderr`) | `vibebridge=info` |
 

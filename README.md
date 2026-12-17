@@ -1,6 +1,6 @@
 <div align="center">
 
-<!-- Banner slot: run Imaginarium-RS to generate assets/banner.jpg when ready -->
+<img src="assets/banner.jpg" alt="VibeBridge" width="100%">
 
 <h1>VibeBridge</h1>
 
@@ -69,3 +69,5 @@ vibebridge proxy
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
+
+<sub>Banner generated with <a href="https://github.com/buckster123/Imaginarium-RS">Imaginarium-RS</a> (<code>gemini-nano-banana-3</code>, job <code>01MA2D042B82YP7SS9ZVHRA103</code>).</sub>

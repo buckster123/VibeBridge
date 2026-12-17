@@ -34,8 +34,8 @@ BACKLOG.md           # slice ledger S0–S6 + post-v1 parking
 - **Language & layout:** Rust edition 2024, two-crate workspace (`vibebridge-core` + `vibebridge-cli`) shipping one binary `vibebridge`.
 - **ACP stack:** `agent-client-protocol = "5.9"` (`features = ["stdio", "process", "schemars"]`) + `agent-client-protocol-conductor = "5.9"` + `schemars = "1"`. Dual mode: `vibebridge wrap -- <agent-cmd>` (embedded conductor) and `vibebridge proxy` (`Proxy.v1()`).
 - **HTTP / Storage / CLI:** `reqwest` (`rustls-tls`), `rusqlite` (`bundled`), `clap` (derive), `ignore`, `toml`, `serde` + `serde_json`, `tracing` (**strictly to `stderr` or log file — `stdout` is sacred ACP JSON-RPC**).
-- **Frontline LLM:** Provider-agnostic `TranspilerBackend` trait (OpenAI-compatible HTTP including local `ApexRouter-RS` at `http://127.0.0.1:8888/v1` and Ollama, Gemini REST structured JSON, Anthropic Messages, plus offline Mock backend). Never assume an API key is present; state degrades honestly.
-- **Checkpoints:** Non-destructive Shadow Git via system `git` + isolated `GIT_INDEX_FILE` + private `refs/vibebridge/checkpoints/<id>` (falls back to bare `.vibe/shadow.git` in non-git folders). Never touches `HEAD`, commit history, or user staged hunks.
+- **Frontline LLM (3 lanes):** Provider-agnostic `TranspilerBackend` trait supporting: (1) zero-API-key harness-native ACP side-session / official harness CLI (`agy -p --json-schema`), (2) local compute via OpenAI-compatible HTTP (`ApexRouter-RS` `:8888`, Ollama `:11434`), and (3) cloud BYOK APIs (Gemini REST, OpenAI-compat, Anthropic) + offline Mock backend. Never assume an API key is present; state degrades honestly.
+- **Checkpoints:** Boomer-proof non-destructive Shadow Git via system `git` + isolated `GIT_INDEX_FILE` + private `refs/vibebridge/checkpoints/<id>` (falls back to bare `.vibe/shadow.git` in non-git folders). Defaults to automatic pre-dispatch snapshots in `Coach` mode (bounded retention) without ever touching `HEAD`, commit history, or user staged hunks.
 - **CI & formatting:** `rustfmt`-clean and `clippy -D warnings` clean from commit 0.
 
 ---
