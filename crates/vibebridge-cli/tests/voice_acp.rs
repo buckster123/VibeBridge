@@ -202,7 +202,9 @@ async fn cloud_voice_tool_calls_dispatch_barge_in_cancel_and_shadow_undo_end_to_
         initial_mode: ProxyMode::Coach,
         primary_domain: "gamedev".into(),
         vad_threshold_dbfs: -34.0,
+        vad_prob_threshold: 0.60,
         mute_tts: true,
+        headphones: false,
         auto_approve: true,
     };
 
@@ -413,7 +415,9 @@ async fn local_cascade_voice_prompt_routes_through_proxy_transpiler_and_speaks_l
         initial_mode: ProxyMode::Coach,
         primary_domain: "gamedev".into(),
         vad_threshold_dbfs: -34.0,
+        vad_prob_threshold: 0.60,
         mute_tts: false, // Enable TTS feedback so Notice -> VoiceCommand::SpeakText fires!
+        headphones: false,
         auto_approve: true,
     };
 
@@ -467,6 +471,113 @@ async fn local_cascade_voice_prompt_routes_through_proxy_transpiler_and_speaks_l
     );
     assert!(saw_worker_done, "Worker turn must complete cleanly");
     assert_eq!(worker_state.lock().unwrap().received_prompts.len(), 1);
+
+    ctrl_tx.send(VoiceControlKey::Quit).await.unwrap();
+    loop_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn bare_laptop_echo_guard_silences_speaker_bleed_for_gemini_live() {
+    let ws = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
+    let (worker, _state) = MockVoiceWorker::new();
+    let proxy_cfg = VibeBridgeProxyConfig {
+        default_mode: ProxyMode::Coach,
+        data_dir_override: Some(data_dir.path().to_path_buf()),
+        backend_override: Some(Arc::new(MockBackend::heuristic())),
+        ..Default::default()
+    };
+
+    let acp = spawn_acp_voice_bridge(proxy_cfg, worker, ws.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let (v_cmd_tx, mut v_cmd_rx) = mpsc::channel::<VoiceCommand>(32);
+    let (v_ev_tx, v_ev_rx) = mpsc::channel::<VoiceEvent>(32);
+    let voice_handle = VoiceSessionHandle {
+        backend: VoiceBackendKind::GeminiLive,
+        cmd_tx: v_cmd_tx,
+        event_rx: v_ev_rx,
+    };
+
+    let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<VoiceControlKey>(16);
+    let (hud_tx, mut hud_rx) = mpsc::unbounded_channel::<VoiceHudEvent>();
+
+    let loop_cfg = VoiceBridgeLoopConfig {
+        cwd: ws.path().to_path_buf(),
+        data_dir_override: Some(data_dir.path().to_path_buf()),
+        initial_mode: ProxyMode::Coach,
+        primary_domain: "gamedev".into(),
+        vad_threshold_dbfs: -34.0,
+        vad_prob_threshold: 0.60,
+        mute_tts: false,
+        headphones: false, // Bare laptop speakers -> echo guard active!
+        auto_approve: true,
+    };
+
+    let loop_task = tokio::spawn(async move {
+        run_voice_bridge_loop(
+            loop_cfg,
+            acp,
+            voice_handle,
+            Some(mic_rx),
+            None,
+            ctrl_rx,
+            hud_tx,
+            None,
+        )
+        .await
+        .unwrap();
+    });
+
+    // 1. Gemini emits 500ms of coach audio -> activates bare-laptop speaker echo-guard!
+    v_ev_tx
+        .send(VoiceEvent::AudioOutPcm24k(vec![42u8; 24_000]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 2. Loud speaker-bleed frame hits the mic while coach is speaking!
+    let mut loud_bleed = Vec::with_capacity(640);
+    for i in 0..320 {
+        let s: i16 = if i % 2 == 0 { 16_000 } else { -16_000 };
+        loud_bleed.extend_from_slice(&s.to_le_bytes());
+    }
+    mic_tx.send(loud_bleed).await.unwrap();
+
+    // Verify Gemini receives ONLY clean zero silence (zero speaker feedback!)
+    let sent = tokio::time::timeout(Duration::from_secs(2), v_cmd_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match sent {
+        VoiceCommand::AudioChunkPcm16(bytes) => {
+            assert_eq!(bytes.len(), 640);
+            assert!(
+                bytes.iter().all(|&b| b == 0),
+                "bare-laptop echo guard MUST replace speaker bleed with clean digital silence"
+            );
+        }
+        other => panic!("expected silenced AudioChunkPcm16, got {other:?}"),
+    }
+
+    // 3. Pressing Spacebar cuts speaker playback immediately (<20ms manual barge-in)!
+    ctrl_tx
+        .send(VoiceControlKey::SpaceInterruptOrMute)
+        .await
+        .unwrap();
+    let flushed = loop {
+        if let VoiceHudEvent::PlaybackFlushed { reason } =
+            tokio::time::timeout(Duration::from_secs(2), hud_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            break reason;
+        }
+    };
+    assert!(flushed.contains("Spacebar"));
 
     ctrl_tx.send(VoiceControlKey::Quit).await.unwrap();
     loop_task.await.unwrap();

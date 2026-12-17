@@ -33,8 +33,9 @@ use vibebridge_core::session::VIBEBRIDGE_MODE_CONFIG_ID;
 use vibebridge_core::transpiler::render_worker_markdown;
 use vibebridge_voice::audio::{
     AudioBackendKind, InterruptibleSpeaker, MicCaptureStream, PLAYBACK_SAMPLE_RATE,
+    select_healthy_capture_device,
 };
-use vibebridge_voice::duplex::analyze_pcm16_le;
+use vibebridge_voice::denoise::{DEFAULT_VAD_PROB_THRESHOLD, NeuralVoiceFilter};
 use vibebridge_voice::engine::{
     VoiceCommand, VoiceEvent, VoiceSessionConfig, VoiceSessionHandle, VoiceToolAction,
     VoiceToolCall, VoiceToolResult, build_voice_coach_instruction, spawn_voice_engine,
@@ -53,10 +54,12 @@ pub struct VoiceStartOptions {
     pub grace_ms: u64,
     pub silence_tail_ms: u64,
     pub vad_threshold_dbfs: f32,
+    pub vad_prob_threshold: f32,
     pub capture_device: Option<String>,
     pub playback_device: Option<String>,
     pub no_audio: bool,
     pub mute_tts: bool,
+    pub headphones: bool,
     pub auto_approve: bool,
     pub agent_cmd: Vec<String>,
 }
@@ -394,7 +397,9 @@ pub struct VoiceBridgeLoopConfig {
     pub initial_mode: ProxyMode,
     pub primary_domain: String,
     pub vad_threshold_dbfs: f32,
+    pub vad_prob_threshold: f32,
     pub mute_tts: bool,
+    pub headphones: bool,
     pub auto_approve: bool,
 }
 
@@ -429,24 +434,31 @@ pub async fn run_voice_bridge_loop(
     let mut mic_muted = false;
     let mut speaker_busy_until = Instant::now();
     let mut pending_perm: Option<PendingPermission> = None;
-
-    // Higher barge-in dBFS threshold while local speaker is actively outputting audio so bare
-    // laptop speakers don't self-trigger `LocalCascade` VAD, while shouting "STOP!" still breaks through!
-    let local_echo_barge_threshold = (cfg.vad_threshold_dbfs + 14.0).min(-14.0);
+    let mut voice_filter = NeuralVoiceFilter::new(if cfg.vad_prob_threshold > 0.0 {
+        cfg.vad_prob_threshold
+    } else {
+        DEFAULT_VAD_PROB_THRESHOLD
+    });
+    let mut coach_transcript_buf = String::new();
 
     loop {
         tokio::select! {
-            // 1. Live microphone 20ms PCM16 frames -> Voice Engine (with smart local echo guard)
+            // 1. Live microphone 20ms PCM16 frames -> RNNoise neural denoiser/VAD + universal echo guard -> Voice Engine
             maybe_pcm = recv_opt_mic(&mut mic_rx) => {
                 let Some(pcm) = maybe_pcm else {
                     mic_rx = None;
                     continue;
                 };
-                let metrics = analyze_pcm16_le(&pcm);
+                let filtered = voice_filter.process_pcm16_16k(&pcm);
+                let speaker_active = Instant::now() < speaker_busy_until;
+
                 if let Some(ref meter) = meter_state
                     && let Ok(mut st) = meter.lock()
                 {
-                    st.mic_dbfs = metrics.dbfs;
+                    st.mic_dbfs = filtered.denoised_dbfs;
+                    st.vad_prob = filtered.vad_prob;
+                    st.voice_active = filtered.voice_active;
+                    st.speaker_active = speaker_active;
                     st.mic_muted = mic_muted;
                     st.worker_busy = worker_busy;
                     st.mode = current_mode;
@@ -454,15 +466,29 @@ pub async fn run_voice_bridge_loop(
                 if mic_muted {
                     continue;
                 }
-                let speaker_active = Instant::now() < speaker_busy_until;
-                if voice.backend == VoiceBackendKind::LocalCascade
-                    && speaker_active
-                    && metrics.dbfs < local_echo_barge_threshold
-                {
-                    // Guard laptop mic from hearing our own Kokoro/espeak TTS output.
+
+                // Universal bare-laptop echo guard: while the coach is speaking out of laptop speakers,
+                // prevent speaker bleed from looping back into Gemini Live / Grok / Local VAD and causing
+                // infinite self-interruptions! Pass `--headphones` to open full simultaneous talk-over,
+                // or press `[Space]` at any moment for instant `<20ms` barge-in.
+                if !cfg.headphones && speaker_active {
+                    voice_filter.reset_gate();
+                    if voice.backend != VoiceBackendKind::LocalCascade {
+                        // Stream clean digital silence so cloud WebSocket timing stays steady without bleed.
+                        let _ = voice
+                            .cmd_tx
+                            .try_send(VoiceCommand::AudioChunkPcm16(vec![0u8; pcm.len()]));
+                    }
                     continue;
                 }
-                let _ = voice.cmd_tx.try_send(VoiceCommand::AudioChunkPcm16(pcm));
+
+                // Flush 200ms denoised pre-roll on gate onset so the very first syllable is never clipped.
+                for pre in filtered.pre_roll_burst {
+                    let _ = voice.cmd_tx.try_send(VoiceCommand::AudioChunkPcm16(pre));
+                }
+                let _ = voice
+                    .cmd_tx
+                    .try_send(VoiceCommand::AudioChunkPcm16(filtered.gated_pcm16));
             }
 
             // 2. Voice Engine events -> Speaker, HUD, and ACP Worker
@@ -477,12 +503,13 @@ pub async fn run_voice_bridge_loop(
                     }
                     VoiceEvent::AudioOutPcm24k(pcm24k) => {
                         if !cfg.mute_tts {
-                            // Estimate playback duration so local echo-guard knows when TTS ends.
+                            // Estimate playback duration + 400ms acoustic room-reverb tail so bare-laptop
+                            // echo-guard cleanly absorbs speaker bleed until the coach finishes speaking.
                             let dur_ms = ((pcm24k.len() / 2) as u64 * 1000)
                                 / u64::from(PLAYBACK_SAMPLE_RATE);
                             let now = Instant::now();
                             let base = speaker_busy_until.max(now);
-                            speaker_busy_until = base + Duration::from_millis(dur_ms + 120);
+                            speaker_busy_until = base + Duration::from_millis(dur_ms + 400);
                             if let Some(ref mut spk) = speaker
                                 && let Err(err) = spk.write_pcm(&pcm24k).await
                             {
@@ -494,6 +521,7 @@ pub async fn run_voice_bridge_loop(
                     }
                     VoiceEvent::InterruptPlayback { reason } => {
                         speaker_busy_until = Instant::now();
+                        coach_transcript_buf.clear();
                         if let Some(ref mut spk) = speaker {
                             spk.flush().await;
                         }
@@ -503,7 +531,18 @@ pub async fn run_voice_bridge_loop(
                         let _ = hud_tx.send(VoiceHudEvent::UserSpoke { text, is_final });
                     }
                     VoiceEvent::CoachTranscript { text, is_final } => {
-                        let _ = hud_tx.send(VoiceHudEvent::CoachSpoke { text, is_final });
+                        if is_final {
+                            coach_transcript_buf.clear();
+                            let _ = hud_tx.send(VoiceHudEvent::CoachSpoke { text, is_final: true });
+                        } else {
+                            if !coach_transcript_buf.is_empty()
+                                && !coach_transcript_buf.ends_with(' ')
+                                && !text.starts_with([' ', '.', ',', '!', '?', '\''])
+                            {
+                                coach_transcript_buf.push(' ');
+                            }
+                            coach_transcript_buf.push_str(&text);
+                        }
                     }
                     VoiceEvent::StagingUpdate { buffered_text, remaining_ms, .. } => {
                         if let Some(ref meter) = meter_state
@@ -550,7 +589,16 @@ pub async fn run_voice_bridge_loop(
                         .await;
                         let _ = voice.cmd_tx.send(VoiceCommand::ToolResponse(res)).await;
                     }
-                    VoiceEvent::TurnComplete => {}
+                    VoiceEvent::TurnComplete => {
+                        let spoken = coach_transcript_buf.trim().to_string();
+                        coach_transcript_buf.clear();
+                        if !spoken.is_empty() {
+                            let _ = hud_tx.send(VoiceHudEvent::CoachSpoke {
+                                text: spoken,
+                                is_final: true,
+                            });
+                        }
+                    }
                     VoiceEvent::Status(msg) => {
                         let _ = hud_tx.send(VoiceHudEvent::Status(msg));
                     }
@@ -968,6 +1016,9 @@ async fn recv_opt_mic(rx: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Vec<u8
 #[derive(Debug, Clone)]
 pub struct LiveMeterState {
     pub mic_dbfs: f32,
+    pub vad_prob: f32,
+    pub voice_active: bool,
+    pub speaker_active: bool,
     pub mic_muted: bool,
     pub worker_busy: bool,
     pub staging_ms: u64,
@@ -978,6 +1029,9 @@ impl Default for LiveMeterState {
     fn default() -> Self {
         Self {
             mic_dbfs: -96.0,
+            vad_prob: 0.0,
+            voice_active: false,
+            speaker_active: false,
             mic_muted: false,
             worker_busy: false,
             staging_ms: 0,
@@ -1054,13 +1108,17 @@ pub async fn run_voice_start(
     let data_dir_override = proxy_config.data_dir_override.clone();
     let acp_handle = spawn_acp_voice_bridge(proxy_config, agent, opts.cwd.clone()).await?;
 
-    // 5. Start local PipeWire/ALSA mic & interruptible speaker (unless --no-audio).
+    // 5. Start local PipeWire/ALSA mic (with automatic DC-rail healing!) & interruptible speaker.
     let mut mic_rx: Option<mpsc::Receiver<Vec<u8>>> = None;
     let mut speaker: Option<InterruptibleSpeaker> = None;
+    let mut mic_notice: Option<String> = None;
 
     if !opts.no_audio {
         let audio_kind = AudioBackendKind::detect()?;
-        let mut mic = MicCaptureStream::start(audio_kind, opts.capture_device.as_deref())?;
+        let selection =
+            select_healthy_capture_device(audio_kind, opts.capture_device.as_deref()).await;
+        mic_notice = selection.notice;
+        let mut mic = MicCaptureStream::start(audio_kind, selection.device.as_deref())?;
         let (fwd_tx, fwd_rx) = mpsc::channel::<Vec<u8>>(64);
         tokio::spawn(async move {
             while let Some(frame) = mic.rx.recv().await {
@@ -1092,11 +1150,19 @@ pub async fn run_voice_start(
     println!("  Worker    : {}", opts.agent_cmd.join(" "));
     println!("  Workspace : {}", opts.cwd.display());
     println!(
-        "  Packs     : [{}] | Mode: {} | Grace: {}ms",
+        "  Packs     : [{}] | Mode: {} | Grace: {}ms | Audio: {}",
         merged.active_pack_names.join(", "),
         initial_mode,
-        opts.grace_ms
+        opts.grace_ms,
+        if opts.headphones {
+            "headphones (open barge-in)"
+        } else {
+            "speakers (RNNoise + echo-guard)"
+        }
     );
+    if let Some(ref note) = mic_notice {
+        println!("  🩺 Mic    : {note}");
+    }
     println!("  Hotkeys   : [Space] Interrupt/Mute | [Enter] Send Now | [Esc] Cancel Worker");
     println!("              [u] Shadow Undo | [m] Mode | [y/n] Allow/Deny | [t] Type | [q] Quit");
     println!("────────────────────────────────────────────────────────────────────────");
@@ -1168,7 +1234,9 @@ pub async fn run_voice_start(
         initial_mode,
         primary_domain,
         vad_threshold_dbfs: opts.vad_threshold_dbfs,
+        vad_prob_threshold: opts.vad_prob_threshold,
         mute_tts: opts.mute_tts,
+        headphones: opts.headphones,
         auto_approve: opts.auto_approve,
     };
 
@@ -1201,8 +1269,16 @@ fn render_meter_line(st: &LiveMeterState) {
     let bar: String = (0..10)
         .map(|i| if i < filled { '█' } else { '░' })
         .collect();
-    let mic_badge = if st.mic_muted { "MUTED" } else { "LIVE " };
-    let state_badge = if st.worker_busy {
+    let mic_badge = if st.mic_muted {
+        "MUTED"
+    } else if st.voice_active {
+        "VOICE"
+    } else {
+        "QUIET"
+    };
+    let state_badge = if st.speaker_active {
+        "COACH SPEAKING [Space=interrupt]"
+    } else if st.worker_busy {
         "WORKER RUNNING [Esc=cancel]"
     } else if st.staging_ms > 0 {
         "STAGING [Enter=send / speak=amend]"
@@ -1210,8 +1286,10 @@ fn render_meter_line(st: &LiveMeterState) {
         "LISTENING"
     };
     print!(
-        "\r\x1b[2K🎤 {mic_badge} [{bar}] {:>5.1}dB | mode:{} | {state_badge}",
-        st.mic_dbfs, st.mode
+        "\r\x1b[2K🎤 {mic_badge} [{bar}] {:>5.1}dB vad:{:>3.0}% | mode:{} | {state_badge}",
+        st.mic_dbfs,
+        st.vad_prob * 100.0,
+        st.mode
     );
     let _ = std::io::stdout().flush();
 }

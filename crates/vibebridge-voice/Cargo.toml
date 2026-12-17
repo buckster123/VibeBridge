@@ -11,6 +11,7 @@ description = "Full-duplex barge-in voice engine, hardware compute scanner, safe
 anyhow.workspace = true
 base64.workspace = true
 futures.workspace = true
+nnnoiseless.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

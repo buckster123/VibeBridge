@@ -252,6 +252,255 @@ pub fn encode_wav_pcm16_mono(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     out
 }
 
+/// Discovered PipeWire audio input source with exact `node.name` usable with `pw-record --target`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeWireSourceInfo {
+    pub id: u32,
+    pub is_default: bool,
+    pub description: String,
+    pub node_name: String,
+}
+
+/// Quick live health classification of a capture source (200ms probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicHealth {
+    Healthy,
+    /// Flat DC rail (e.g. AMD Ryzen AI `acp-pdm-mach` Linux DMIC pegged at -32768).
+    DcRailed,
+    /// Zero audio bytes / completely silent or unreachable.
+    SilentOrUnavailable,
+}
+
+/// Result of auto-selecting a healthy capture device before launching voice capture.
+#[derive(Debug, Clone)]
+pub struct CaptureSelection {
+    pub device: Option<String>,
+    pub notice: Option<String>,
+}
+
+/// Parses `wpctl status` Audio -> Sources and inspects each source for its `node.name`.
+#[must_use]
+pub fn probe_pipewire_audio_sources() -> Vec<PipeWireSourceInfo> {
+    let Ok(out) = Command::new("wpctl").arg("status").output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let full = String::from_utf8_lossy(&out.stdout);
+    let mut in_audio = false;
+    let mut in_sources = false;
+    let mut raw_ids: Vec<(u32, bool, String)> = Vec::new();
+
+    for line in full.lines() {
+        if line.starts_with("Audio") {
+            in_audio = true;
+            continue;
+        }
+        if in_audio
+            && !line.starts_with(' ')
+            && !line.starts_with('├')
+            && !line.starts_with('└')
+            && !line.starts_with('│')
+            && !line.is_empty()
+        {
+            break;
+        }
+        if !in_audio {
+            continue;
+        }
+        if line.contains("Sources:") {
+            in_sources = true;
+            continue;
+        }
+        if in_sources
+            && (line.contains("Filters:")
+                || line.contains("Streams:")
+                || line.contains("Sinks:")
+                || line.contains("Devices:"))
+        {
+            in_sources = false;
+            continue;
+        }
+        if !in_sources {
+            continue;
+        }
+
+        let trimmed = line.trim_start_matches([' ', '│', '├', '└', '─']).trim();
+        let (is_default, rest) = if let Some(after_star) = trimmed.strip_prefix('*') {
+            (true, after_star.trim())
+        } else {
+            (false, trimmed)
+        };
+        let Some((id_part, label_part)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(id) = id_part.trim().parse::<u32>() else {
+            continue;
+        };
+        let desc = label_part
+            .split('[')
+            .next()
+            .unwrap_or(label_part)
+            .trim()
+            .to_string();
+        raw_ids.push((id, is_default, desc));
+    }
+
+    let mut sources = Vec::new();
+    for (id, is_default, fallback_desc) in raw_ids {
+        let Ok(insp) = Command::new("wpctl")
+            .args(["inspect", &id.to_string()])
+            .output()
+        else {
+            continue;
+        };
+        if !insp.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&insp.stdout);
+        let node_name = extract_wpctl_prop(&text, "node.name").unwrap_or_default();
+        let description = extract_wpctl_prop(&text, "node.description").unwrap_or(fallback_desc);
+        if !node_name.is_empty() {
+            sources.push(PipeWireSourceInfo {
+                id,
+                is_default,
+                description,
+                node_name,
+            });
+        }
+    }
+    sources
+}
+
+fn extract_wpctl_prop(inspect_out: &str, key: &str) -> Option<String> {
+    for line in inspect_out.lines() {
+        let cleaned = line.trim().trim_start_matches('*').trim();
+        if let Some(rest) = cleaned.strip_prefix(key)
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let trimmed = val.trim().trim_matches('"').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Samples ~200ms of PCM from a PipeWire source to detect DC-railed (broken Linux DMIC) mics.
+pub async fn probe_pipewire_source_health(target_node_name: Option<&str>) -> MicHealth {
+    let mut cmd = TokioCommand::new("pw-record");
+    cmd.args([
+        "--raw",
+        "--format",
+        "s16",
+        "--rate",
+        &CAPTURE_SAMPLE_RATE.to_string(),
+        "--channels",
+        "1",
+    ]);
+    if let Some(target) = target_node_name {
+        cmd.args(["--target", target]);
+    }
+    cmd.arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return MicHealth::SilentOrUnavailable;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        return MicHealth::SilentOrUnavailable;
+    };
+
+    // Read 200ms (6400 bytes @ 16 kHz s16le) with a 1.2s safety timeout.
+    let mut buf = vec![0u8; CAPTURE_FRAME_BYTES * 10];
+    let read_ok = tokio::time::timeout(
+        std::time::Duration::from_millis(1200),
+        stdout.read_exact(&mut buf),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok());
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    if !read_ok {
+        return MicHealth::SilentOrUnavailable;
+    }
+    if crate::denoise::is_dc_railed_pcm16(&buf) {
+        return MicHealth::DcRailed;
+    }
+    let metrics = crate::duplex::analyze_pcm16_le(&buf);
+    if metrics.dbfs <= -95.0 {
+        MicHealth::SilentOrUnavailable
+    } else {
+        MicHealth::Healthy
+    }
+}
+
+/// Auto-selects a healthy capture source when the user didn't pass `--capture-device`,
+/// automatically healing DC-railed Linux DMIC defaults (e.g. AMD Ryzen AI `Mic1` -> `Mic2`)!
+pub async fn select_healthy_capture_device(
+    backend: AudioBackendKind,
+    requested: Option<&str>,
+) -> CaptureSelection {
+    if let Some(explicit) = requested {
+        return CaptureSelection {
+            device: Some(explicit.to_string()),
+            notice: None,
+        };
+    }
+    if backend != AudioBackendKind::PipeWire {
+        return CaptureSelection {
+            device: None,
+            notice: None,
+        };
+    }
+
+    let default_health = probe_pipewire_source_health(None).await;
+    if default_health == MicHealth::Healthy {
+        return CaptureSelection {
+            device: None,
+            notice: None,
+        };
+    }
+
+    let sources = probe_pipewire_audio_sources();
+    for src in sources.iter().filter(|s| !s.is_default) {
+        if probe_pipewire_source_health(Some(&src.node_name)).await == MicHealth::Healthy {
+            let reason = match default_health {
+                MicHealth::DcRailed => "default PipeWire mic is DC-railed (pegged near -32768)",
+                MicHealth::SilentOrUnavailable => "default PipeWire mic produced no audio",
+                MicHealth::Healthy => "default mic healthy",
+            };
+            return CaptureSelection {
+                device: Some(src.node_name.clone()),
+                notice: Some(format!(
+                    "Auto-healed mic: {reason} -> switched to \"{}\" ({})",
+                    src.description, src.node_name
+                )),
+            };
+        }
+    }
+
+    CaptureSelection {
+        device: None,
+        notice: if default_health == MicHealth::DcRailed {
+            Some(
+                "Warning: default PipeWire mic appears DC-railed (constant clip) and no alternate healthy mic was found; pass `--capture-device <node.name>`."
+                    .into(),
+            )
+        } else {
+            None
+        },
+    }
+}
+
 /// Enumerates visible audio capture & playback devices (`wpctl status` on PipeWire, fallback `arecord -l`).
 pub fn list_audio_devices_report() -> String {
     if let Ok(out) = Command::new("wpctl").arg("status").output()
@@ -278,10 +527,27 @@ pub fn list_audio_devices_report() -> String {
             }
         }
         if !lines.is_empty() {
-            return format!(
+            let mut report = format!(
                 "PipeWire Audio Devices (`wpctl status`):\n{}",
                 lines.join("\n")
             );
+            let sources = probe_pipewire_audio_sources();
+            if !sources.is_empty() {
+                report
+                    .push_str("\n\nCopy-paste `--capture-device` targets (PipeWire node.name):\n");
+                for src in sources {
+                    let marker = if src.is_default {
+                        "* (default)"
+                    } else {
+                        "           "
+                    };
+                    report.push_str(&format!(
+                        "  {} {:>3}. {}  ->  --capture-device {}\n",
+                        marker, src.id, src.description, src.node_name
+                    ));
+                }
+            }
+            return report;
         }
     }
 
