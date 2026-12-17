@@ -1,0 +1,16 @@
+[package]
+name = "vibebridge-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Full-duplex barge-in voice engine, hardware compute scanner, safe 0600 onboarding, and PipeWire/ALSA audio transport for VibeBridge."
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

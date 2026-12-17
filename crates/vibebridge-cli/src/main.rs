@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use std::io::Write;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use vibebridge_cli::proxy::{VibeBridgeProxyConfig, run_proxy, run_wrap};
@@ -14,6 +15,9 @@ use vibebridge_core::transpiler::{
     ActiveVocabItem, TranspileDecision, TranspileInput, build_external_backend,
     render_worker_markdown,
 };
+use vibebridge_voice::audio::list_audio_devices_report;
+use vibebridge_voice::env::{VoiceKeyStore, newcomer_onboarding_guide, save_env_key};
+use vibebridge_voice::hardware::HardwareProfile;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -123,6 +127,40 @@ enum Command {
     Vocab,
     /// List compiled-in Tier 1 domain packs.
     ListPacks,
+    /// Full-duplex voice companion diagnostics, hardware probe, device listing, and boomer-proof setup.
+    Voice {
+        /// Override VibeBridge config directory holding `env` (defaults to `~/.config/vibebridge`).
+        #[arg(long, env = "VIBEBRIDGE_CONFIG_DIR")]
+        config_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: VoiceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceAction {
+    /// Scan CPU, RAM, GPU/VRAM, PipeWire/ALSA, local voice sidecars, and keys to recommend the best voice lane.
+    Doctor,
+    /// List detected PipeWire / ALSA microphones and speakers on this machine.
+    Devices,
+    /// Guided boomer-proof onboarding and `chmod 0600` credential storage (`~/.config/vibebridge/env`).
+    Setup {
+        /// Store a Google Gemini API key (`GEMINI_API_KEY`, recommended default for Gemini Live).
+        #[arg(long)]
+        gemini: bool,
+        /// Store an xAI API key (`XAI_API_KEY`, for Grok Voice Realtime).
+        #[arg(long)]
+        xai: bool,
+        /// Store an OpenAI API key (`OPENAI_API_KEY`, for OpenAI Realtime).
+        #[arg(long)]
+        openai: bool,
+        /// Store a local full-duplex STS WebSocket URL (`VIBEBRIDGE_LOCAL_VOICE_WS`, e.g. ws://127.0.0.1:8998).
+        #[arg(long)]
+        local_ws: Option<String>,
+        /// Read the key non-interactively from stdin (useful for scripts; never printed back).
+        #[arg(long)]
+        key_stdin: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -193,6 +231,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Voice { config_dir, action } => run_voice_command(config_dir.as_deref(), action),
         Command::Vocab => {
             let ledger = Ledger::open_in_dir(cli.data_dir.as_deref())?;
             let stats = ledger.stats()?;
@@ -453,4 +492,251 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn run_voice_command(config_dir: Option<&std::path::Path>, action: VoiceAction) -> Result<()> {
+    match action {
+        VoiceAction::Doctor => {
+            let profile = HardwareProfile::probe();
+            let keys = VoiceKeyStore::load(config_dir)?;
+            let rec = profile.recommend(&keys);
+
+            println!("=== VibeBridge Voice Doctor ===");
+            println!(
+                "CPU       : {} ({} threads)",
+                profile.cpu_model, profile.cpu_threads
+            );
+            println!(
+                "Memory    : {:.1} GiB total ({:.1} GiB available)",
+                profile.total_ram_mb as f64 / 1024.0,
+                profile.available_ram_mb as f64 / 1024.0
+            );
+            if profile.gpus.is_empty() {
+                println!("GPU       : none detected (CPU-only)");
+            } else {
+                for gpu in &profile.gpus {
+                    let kind = if gpu.is_integrated {
+                        "integrated"
+                    } else {
+                        "discrete"
+                    };
+                    let display_name = if gpu
+                        .name
+                        .to_ascii_lowercase()
+                        .starts_with(&gpu.vendor.to_ascii_lowercase())
+                    {
+                        gpu.name.clone()
+                    } else {
+                        format!("{} {}", gpu.vendor, gpu.name)
+                    };
+                    println!(
+                        "GPU       : {} ({:.1} GiB dedicated VRAM, {})",
+                        display_name,
+                        gpu.dedicated_vram_mb as f64 / 1024.0,
+                        kind
+                    );
+                }
+            }
+            println!(
+                "Audio I/O : {}",
+                profile
+                    .audio
+                    .preferred_transport()
+                    .unwrap_or("MISSING — install PipeWire (pipewire-utils) or ALSA (alsa-utils)")
+            );
+            println!(
+                "Sidecars  : apex-stt(:8771)={} | apex-tts(:8770)={} | whisper-cpp={} | pocket-tts={} | espeak-ng={}",
+                yes_no(profile.sidecars.apex_stt_live),
+                yes_no(profile.sidecars.apex_tts_live),
+                yes_no(profile.sidecars.has_whisper_cpp),
+                yes_no(profile.sidecars.has_pocket_tts),
+                yes_no(profile.sidecars.has_espeak_ng),
+            );
+            println!();
+            println!(
+                "Keys & Endpoints (env file: {}):",
+                keys.env_file_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "default".into())
+            );
+            println!(
+                "  GEMINI_API_KEY          : {}",
+                keys.gemini_api_key
+                    .as_ref()
+                    .map_or_else(|| "not configured".into(), |s| s.summary())
+            );
+            println!(
+                "  XAI_API_KEY             : {}",
+                keys.xai_api_key
+                    .as_ref()
+                    .map_or_else(|| "not configured".into(), |s| s.summary())
+            );
+            println!(
+                "  OPENAI_API_KEY          : {}",
+                keys.openai_api_key
+                    .as_ref()
+                    .map_or_else(|| "not configured".into(), |s| s.summary())
+            );
+            if let Some(ref ws) = keys.local_duplex_ws_url {
+                println!("  VIBEBRIDGE_LOCAL_VOICE_WS: {ws}");
+            }
+            if let Some(ref stt) = keys.local_stt_url {
+                println!("  VIBEBRIDGE_STT_URL      : {stt}");
+            }
+            if let Some(ref tts) = keys.local_tts_url {
+                println!("  VIBEBRIDGE_TTS_URL      : {tts}");
+            }
+            println!();
+            println!("Local Compute Verdict:");
+            println!("  {}", rec.local_compute_verdict);
+            println!("Suggested Local Models:");
+            for model in &rec.suggested_local_models {
+                println!("  - {model}");
+            }
+            println!();
+            println!(
+                "Recommended Lane : {} [{}] ({})",
+                rec.primary.label(),
+                rec.primary.as_str(),
+                if rec.ready_now {
+                    "READY NOW"
+                } else {
+                    "NEEDS SETUP"
+                }
+            );
+            println!("Summary          : {}", rec.summary);
+            if !rec.next_steps.is_empty() {
+                println!("Next Steps:");
+                for step in &rec.next_steps {
+                    println!("  -> {step}");
+                }
+            }
+            Ok(())
+        }
+        VoiceAction::Devices => {
+            println!("{}", list_audio_devices_report());
+            Ok(())
+        }
+        VoiceAction::Setup {
+            gemini,
+            xai,
+            openai,
+            local_ws,
+            key_stdin,
+        } => {
+            let mut did_write = false;
+            if gemini {
+                read_and_save_secret(
+                    config_dir,
+                    "GEMINI_API_KEY",
+                    "Google AI Studio API Key (https://aistudio.google.com/apikey)",
+                    key_stdin,
+                )?;
+                did_write = true;
+            }
+            if xai {
+                read_and_save_secret(
+                    config_dir,
+                    "XAI_API_KEY",
+                    "xAI Console API Key (https://console.x.ai)",
+                    key_stdin,
+                )?;
+                did_write = true;
+            }
+            if openai {
+                read_and_save_secret(
+                    config_dir,
+                    "OPENAI_API_KEY",
+                    "OpenAI API Key (https://platform.openai.com/api-keys)",
+                    key_stdin,
+                )?;
+                did_write = true;
+            }
+            if let Some(ws_url) = local_ws {
+                let path = save_env_key(config_dir, "VIBEBRIDGE_LOCAL_VOICE_WS", &ws_url)?;
+                println!(
+                    "Saved VIBEBRIDGE_LOCAL_VOICE_WS to {} (chmod 0600).",
+                    path.display()
+                );
+                did_write = true;
+            }
+            if !did_write {
+                println!("{}", newcomer_onboarding_guide());
+                println!("Tip: Run `vibebridge voice doctor` to see what your hardware can run!");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn read_and_save_secret(
+    config_dir: Option<&std::path::Path>,
+    env_key: &str,
+    prompt_label: &str,
+    from_stdin_pipe: bool,
+) -> Result<()> {
+    let mut raw = String::new();
+    if from_stdin_pipe {
+        std::io::stdin()
+            .read_line(&mut raw)
+            .context("failed to read secret from stdin")?;
+    } else {
+        eprint!("Paste {prompt_label} (input hidden): ");
+        let _ = std::io::stderr().flush();
+        let _echo_guard = TerminalEchoGuard::disable_if_tty();
+        std::io::stdin()
+            .read_line(&mut raw)
+            .context("failed to read secret interactively")?;
+        drop(_echo_guard);
+        eprintln!();
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty value supplied for {env_key}; nothing saved");
+    }
+
+    let path = save_env_key(config_dir, env_key, trimmed)?;
+    println!(
+        "Saved {env_key} (len={}) to {} (chmod 0600).",
+        trimmed.len(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// Best-effort Unix TTY echo suppressor so pasted API keys never appear in scrollback.
+struct TerminalEchoGuard {
+    restore: bool,
+}
+
+impl TerminalEchoGuard {
+    fn disable_if_tty() -> Self {
+        #[cfg(unix)]
+        {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                let ok = std::process::Command::new("stty")
+                    .arg("-echo")
+                    .status()
+                    .is_ok_and(|s| s.success());
+                return Self { restore: ok };
+            }
+        }
+        Self { restore: false }
+    }
+}
+
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.restore {
+            let _ = std::process::Command::new("stty").arg("echo").status();
+        }
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
 }

@@ -2548,6 +2548,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vibebridge-core",
+ "vibebridge-voice",
 ]
 
 [[package]]
@@ -2564,6 +2565,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
+]
+
+[[package]]
+name = "vibebridge-voice"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 
