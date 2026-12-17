@@ -2,4 +2,5 @@
 //! for both the `vibebridge` binary and in-process integration tests.
 
 pub mod proxy;
+pub mod setup;
 pub mod voice_session;

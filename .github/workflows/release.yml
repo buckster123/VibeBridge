@@ -1,0 +1,57 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x86_64:
+    name: Build Linux x86_64 Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked -p vibebridge-cli
+
+      - name: Package tarball & SHA-256
+        run: |
+          mkdir -p dist/stage
+          cp target/release/vibebridge dist/stage/vibebridge
+          strip dist/stage/vibebridge || true
+          chmod 0755 dist/stage/vibebridge
+          cp README.md LICENSE dist/stage/
+          ASSET="vibebridge-x86_64-unknown-linux-gnu.tar.gz"
+          tar -C dist/stage -czf "dist/${ASSET}" vibebridge README.md LICENSE
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          ls -lh dist/
+          cat "dist/${ASSET}.sha256"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibebridge-x86_64-unknown-linux-gnu
+          path: |
+            dist/vibebridge-x86_64-unknown-linux-gnu.tar.gz
+            dist/vibebridge-x86_64-unknown-linux-gnu.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/vibebridge-x86_64-unknown-linux-gnu.tar.gz
+            dist/vibebridge-x86_64-unknown-linux-gnu.tar.gz.sha256

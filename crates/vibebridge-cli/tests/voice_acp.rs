@@ -18,8 +18,8 @@ use tempfile::TempDir;
 use tokio::sync::{Notify, mpsc};
 use vibebridge_cli::proxy::VibeBridgeProxyConfig;
 use vibebridge_cli::voice_session::{
-    VoiceBridgeLoopConfig, VoiceControlKey, VoiceHudEvent, overlay_action_to_control_key,
-    run_voice_bridge_loop, spawn_acp_voice_bridge,
+    VoiceBridgeLoopConfig, VoiceControlKey, VoiceHudEvent, handle_overlay_setup_action,
+    overlay_action_to_control_key, run_voice_bridge_loop, spawn_acp_voice_bridge,
 };
 use vibebridge_core::config::ProxyMode;
 use vibebridge_core::ledger::Ledger;
@@ -383,15 +383,11 @@ async fn cloud_voice_tool_calls_dispatch_barge_in_cancel_and_shadow_undo_end_to_
 
     // Verify floating overlay snapshot received Live Mirror + barge-in/undo flash + GUI action toggles!
     ctrl_tx
-        .send(overlay_action_to_control_key(OverlayAction::SetMode(
-            ProxyMode::Ghost,
-        )))
+        .send(overlay_action_to_control_key(OverlayAction::SetMode(ProxyMode::Ghost)).unwrap())
         .await
         .unwrap();
     ctrl_tx
-        .send(overlay_action_to_control_key(
-            OverlayAction::ToggleHeadphones,
-        ))
+        .send(overlay_action_to_control_key(OverlayAction::ToggleHeadphones).unwrap())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -612,4 +608,34 @@ async fn bare_laptop_echo_guard_silences_speaker_bleed_for_gemini_live() {
 
     ctrl_tx.send(VoiceControlKey::Quit).await.unwrap();
     loop_task.await.unwrap();
+}
+
+#[test]
+fn overlay_setup_action_saves_key_chmod_0600_and_redacts_debug() {
+    let dir = TempDir::new().unwrap();
+    let snap = Arc::new(Mutex::new(OverlaySnapshot::default()));
+    let act = OverlayAction::SaveApiKey {
+        env_key: "GEMINI_API_KEY".into(),
+        value: "AIza-super-secret-test-key-9999".into(),
+    };
+
+    let dbg_str = format!("{act:?}");
+    assert!(
+        !dbg_str.contains("AIza-super-secret"),
+        "OverlayAction Debug MUST redact raw API key values: {dbg_str}"
+    );
+    assert!(dbg_str.contains("redacted"));
+
+    let consumed = handle_overlay_setup_action(act, &snap, Some(dir.path()));
+    assert!(consumed.is_none());
+
+    let guard = snap.lock().unwrap();
+    assert!(guard.setup.has_gemini_key);
+    assert!(guard.setup.feedback.contains("GEMINI_API_KEY"));
+    assert!(!guard.setup.feedback.contains("AIza-super-secret"));
+
+    let env_file = dir.path().join("env");
+    assert!(env_file.is_file());
+    let contents = std::fs::read_to_string(&env_file).unwrap();
+    assert!(contents.contains("GEMINI_API_KEY=AIza-super-secret-test-key-9999"));
 }

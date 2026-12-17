@@ -30,7 +30,19 @@
 
 ---
 
-## Post-v0.3 parking
+## v0.4 — S8 Boomer-Proof Install, Onboarding Wizard & AGY Headline Integration
+
+- [x] **S8 — Prebuilt Release Pipeline, `install.sh` & `vibebridge setup` (TUI + GUI)** *(2026-12-17)*: Bumped workspace to `v0.4.0`; added `.github/workflows/release.yml` (tag-triggered precompiled Linux `x86_64` tarballs + `.sha256`), POSIX `scripts/install.sh` (SHA-256 verified 1-line installer with zero silent `sudo`, PipeWire/`git`/`PATH` checks, and automatic onboarding launch), `crates/vibebridge-cli/src/setup.rs` (`vibebridge setup`, `--check`, `--wire-zed` JSONC-safe with `.bak` backup, `--install-desktop` XDG app menu entry), and integrated `⚙ Setup` GUI drawer tab (`vibebridge setup --gui`) inside `vibebridge-overlay` with redacted `OverlayAction::SaveApiKey` (`chmod 0600`) + 1-click Zed & desktop launcher buttons. Overhauled `README.md` to `v0.4 · live` with 1-line install, Antigravity (`agy`) headline integration, and manual/source step-by-step guide. Verified with 69/69 tests, `clippy -D warnings`, `sh -n scripts/install.sh`, release binary build (`vibebridge 0.4.0`), live `vibebridge setup --check` (detecting `agy` headline + auto-healing PipeWire DMIC `Mic1` -> `Mic2`), and live Wayland + AMD Radeon 840M Vulkan `vibebridge setup --gui` launch smoke test.
+
+---
+
+## v0.5 — S9 Cross-Platform Portability (macOS & Windows)
+
+- [ ] **S9 — macOS (Apple Silicon) & Windows 11 Native Support**: Add `cpal` CoreAudio/WASAPI audio backend (keeping PipeWire + DC-rail healing on Linux), cross-platform config/data dirs (`%APPDATA%` / `~/Library/Application Support`), pure-Rust `PATH` + `sysinfo` hardware probes, `crossterm` raw key input, `scripts/install.ps1` for PowerShell, and 3-OS GitHub Actions CI + Release matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`).
+
+---
+
+## Post-v0.5 parking
 
 - **ACP v2 Protocol Router**: Dual v1/v2 `Proxy.protocol_router()` once ACP v2 exits `unstable_protocol_v2` and major editors adopt it.
 - **Community Pack Registry / `vibebridge pack add`**: Pull shareable domain packs (Godot, Roblox/Luau, Audio DSP, Music/Shaders) from Git URLs.

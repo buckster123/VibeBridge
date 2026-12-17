@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use vibebridge_cli::proxy::{VibeBridgeProxyConfig, run_proxy, run_wrap};
+use vibebridge_cli::setup::{SetupCliOptions, run_setup_wizard};
 use vibebridge_cli::voice_session::{
     VoiceOverlayBinding, VoiceStartOptions, run_overlay_mic_preview, run_voice_start,
     run_voice_start_with_overlay,
@@ -148,6 +149,30 @@ enum Command {
         #[command(subcommand)]
         action: VoiceAction,
     },
+    /// Boomer-proof onboarding wizard: detects AGY & coding agents, tests mic/GPU, sets up voice keys, Zed & app launcher.
+    Setup {
+        /// Launch the visual floating GUI Setup Drawer instead of the interactive terminal wizard.
+        #[arg(long)]
+        gui: bool,
+        /// Print environment, harness, mic & voice readiness diagnostics without prompting.
+        #[arg(long)]
+        check: bool,
+        /// One-click register VibeBridge in Zed's `settings.json` (`agent_servers`) with automatic backup.
+        #[arg(long)]
+        wire_zed: bool,
+        /// Install a clickable "VibeBridge Voice" icon into your Linux desktop app menu.
+        #[arg(long)]
+        install_desktop: bool,
+        /// Override VibeBridge config directory holding `env` (defaults to `~/.config/vibebridge`).
+        #[arg(long, env = "VIBEBRIDGE_CONFIG_DIR")]
+        config_dir: Option<PathBuf>,
+        /// Use zero-GPU pure-egui vector orb instead of 60fps WGSL shader (with `--gui`).
+        #[arg(long)]
+        no_shader: bool,
+        /// Disable live microphone capture during `--gui` setup preview.
+        #[arg(long)]
+        no_audio: bool,
+    },
     /// Launch the standalone floating audio-reactive WGSL orb & Boomer Control HUD hooked live to your mic.
     Overlay {
         /// Use the lightweight zero-GPU pure-egui vector orb instead of the 60fps WGSL shader.
@@ -168,6 +193,9 @@ enum Command {
         /// Run pure visual preview without capturing from microphone.
         #[arg(long)]
         no_audio: bool,
+        /// Override VibeBridge config directory holding `env` (defaults to `~/.config/vibebridge`).
+        #[arg(long, env = "VIBEBRIDGE_CONFIG_DIR")]
+        config_dir: Option<PathBuf>,
     },
 }
 
@@ -322,6 +350,47 @@ fn main() -> Result<()> {
 
     // Intercept OS-main-thread GUI commands BEFORE entering `rt.block_on` (`docs/overlay-design.md` §2)!
     match cli.command {
+        Command::Setup {
+            gui: true,
+            config_dir,
+            no_shader,
+            no_audio,
+            ..
+        } => {
+            let snapshot = Arc::new(Mutex::new(OverlaySnapshot::default()));
+            let (action_tx, action_rx) = tokio::sync::mpsc::channel::<OverlayAction>(32);
+            let bg_snap = Arc::clone(&snapshot);
+            let bg_handle = rt.spawn(async move {
+                run_overlay_mic_preview(
+                    bg_snap,
+                    action_rx,
+                    None,
+                    DEFAULT_VAD_PROB_THRESHOLD,
+                    no_audio,
+                    config_dir,
+                )
+                .await
+            });
+
+            let gui_res = run_overlay_native(
+                snapshot,
+                action_tx.clone(),
+                OverlayLaunchConfig {
+                    shader_enabled: !no_shader,
+                    start_expanded: true,
+                    start_in_setup: true,
+                    hover_expand: false,
+                    always_on_top: true,
+                    title: "VibeBridge Setup".into(),
+                },
+            );
+            let _ = action_tx.try_send(OverlayAction::Quit);
+            rt.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(2), bg_handle).await;
+            });
+            rt.shutdown_timeout(Duration::from_secs(2));
+            gui_res
+        }
         Command::Overlay {
             no_shader,
             expanded,
@@ -329,13 +398,21 @@ fn main() -> Result<()> {
             capture_device,
             vad_prob,
             no_audio,
+            config_dir,
         } => {
             let snapshot = Arc::new(Mutex::new(OverlaySnapshot::default()));
             let (action_tx, action_rx) = tokio::sync::mpsc::channel::<OverlayAction>(32);
             let bg_snap = Arc::clone(&snapshot);
             let bg_handle = rt.spawn(async move {
-                run_overlay_mic_preview(bg_snap, action_rx, capture_device, vad_prob, no_audio)
-                    .await
+                run_overlay_mic_preview(
+                    bg_snap,
+                    action_rx,
+                    capture_device,
+                    vad_prob,
+                    no_audio,
+                    config_dir,
+                )
+                .await
             });
 
             let gui_res = run_overlay_native(
@@ -344,6 +421,7 @@ fn main() -> Result<()> {
                 OverlayLaunchConfig {
                     shader_enabled: !no_shader,
                     start_expanded: expanded,
+                    start_in_setup: false,
                     hover_expand,
                     always_on_top: true,
                     title: "VibeBridge Voice".into(),
@@ -419,6 +497,7 @@ fn main() -> Result<()> {
                 OverlayLaunchConfig {
                     shader_enabled: !no_shader,
                     start_expanded: overlay_expanded,
+                    start_in_setup: false,
                     hover_expand: overlay_hover,
                     always_on_top: true,
                     title: "VibeBridge Voice".into(),
@@ -477,6 +556,23 @@ async fn run_cli_async(
 ) -> Result<()> {
     match command {
         Command::Overlay { .. } => unreachable!("handled on OS main thread"),
+        Command::Setup { gui: true, .. } => unreachable!("handled on OS main thread"),
+        Command::Setup {
+            gui: false,
+            check,
+            wire_zed,
+            install_desktop,
+            config_dir,
+            ..
+        } => {
+            run_setup_wizard(SetupCliOptions {
+                config_dir,
+                check_only: check,
+                wire_zed,
+                install_desktop,
+            })
+            .await
+        }
         Command::ListPacks => {
             let packs = load_builtin_packs()?;
             for (name, pack) in packs {

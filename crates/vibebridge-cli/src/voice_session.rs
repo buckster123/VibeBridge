@@ -4,6 +4,11 @@
 //! an embedded `ConductorImpl` + `VibeBridgeProxy` + downstream ACP worker agent.
 
 use crate::proxy::{ProxyInspector, VibeBridgeProxy, VibeBridgeProxyConfig};
+use crate::setup::{
+    collect_setup_diagnostics_inner, current_vibebridge_bin_path, default_linux_applications_dir,
+    default_zed_settings_path, detect_harnesses, install_linux_desktop_entry,
+    wire_zed_agent_server,
+};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ClientSessionCapabilities, ContentBlock,
@@ -16,7 +21,7 @@ use agent_client_protocol::{AcpAgent, ByteStreams, Client, ConnectTo};
 use agent_client_protocol_conductor::{ConductorImpl, ProxiesAndAgent};
 use anyhow::{Context, Result, bail};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::duplex;
@@ -31,7 +36,7 @@ use vibebridge_core::packs::{
 use vibebridge_core::radar::scan_workspace;
 use vibebridge_core::session::VIBEBRIDGE_MODE_CONFIG_ID;
 use vibebridge_core::transpiler::render_worker_markdown;
-use vibebridge_overlay::{OverlayAction, OverlaySnapshot};
+use vibebridge_overlay::{OverlayAction, OverlaySetupInfo, OverlaySnapshot};
 use vibebridge_voice::audio::{
     AudioBackendKind, InterruptibleSpeaker, MicCaptureStream, PLAYBACK_SAMPLE_RATE,
     select_healthy_capture_device,
@@ -41,7 +46,7 @@ use vibebridge_voice::engine::{
     VoiceCommand, VoiceEvent, VoiceSessionConfig, VoiceSessionHandle, VoiceToolAction,
     VoiceToolCall, VoiceToolResult, build_voice_coach_instruction, spawn_voice_engine,
 };
-use vibebridge_voice::env::{VoiceBackendKind, VoiceKeyStore};
+use vibebridge_voice::env::{VoiceBackendKind, VoiceKeyStore, save_env_key};
 use vibebridge_voice::hardware::HardwareProfile;
 
 /// CLI configuration for launching `vibebridge voice start`.
@@ -1277,21 +1282,171 @@ pub struct VoiceOverlayBinding {
     pub action_rx: mpsc::Receiver<OverlayAction>,
 }
 
-/// Converts a GUI overlay button action into the unified `VoiceControlKey` pipeline (1:1 parity!).
+/// Converts a GUI overlay control button action into the unified `VoiceControlKey` pipeline (1:1 parity!).
+/// Returns `None` for setup-drawer actions handled separately by `handle_overlay_setup_action`.
 #[must_use]
-pub fn overlay_action_to_control_key(action: OverlayAction) -> VoiceControlKey {
+pub fn overlay_action_to_control_key(action: OverlayAction) -> Option<VoiceControlKey> {
     match action {
-        OverlayAction::SpaceInterruptOrMute => VoiceControlKey::SpaceInterruptOrMute,
-        OverlayAction::EnterDispatchNow => VoiceControlKey::EnterDispatchNow,
-        OverlayAction::EscCancelAll => VoiceControlKey::EscCancelAll,
-        OverlayAction::UndoCheckpoint => VoiceControlKey::UndoCheckpoint,
-        OverlayAction::SetMode(mode) => VoiceControlKey::SetMode(mode),
-        OverlayAction::CycleMode => VoiceControlKey::CycleMode,
-        OverlayAction::ApprovePermission => VoiceControlKey::ApprovePermission,
-        OverlayAction::DenyPermission => VoiceControlKey::DenyPermission,
-        OverlayAction::TypedPrompt(text) => VoiceControlKey::TypedPrompt(text),
-        OverlayAction::ToggleHeadphones => VoiceControlKey::ToggleHeadphones,
-        OverlayAction::Quit => VoiceControlKey::Quit,
+        OverlayAction::SpaceInterruptOrMute => Some(VoiceControlKey::SpaceInterruptOrMute),
+        OverlayAction::EnterDispatchNow => Some(VoiceControlKey::EnterDispatchNow),
+        OverlayAction::EscCancelAll => Some(VoiceControlKey::EscCancelAll),
+        OverlayAction::UndoCheckpoint => Some(VoiceControlKey::UndoCheckpoint),
+        OverlayAction::SetMode(mode) => Some(VoiceControlKey::SetMode(mode)),
+        OverlayAction::CycleMode => Some(VoiceControlKey::CycleMode),
+        OverlayAction::ApprovePermission => Some(VoiceControlKey::ApprovePermission),
+        OverlayAction::DenyPermission => Some(VoiceControlKey::DenyPermission),
+        OverlayAction::TypedPrompt(text) => Some(VoiceControlKey::TypedPrompt(text)),
+        OverlayAction::ToggleHeadphones => Some(VoiceControlKey::ToggleHeadphones),
+        OverlayAction::Quit => Some(VoiceControlKey::Quit),
+        OverlayAction::SaveApiKey { .. }
+        | OverlayAction::WireZed
+        | OverlayAction::InstallDesktopLauncher => None,
+    }
+}
+
+/// Populates `OverlaySnapshot.setup` for the floating drawer's `⚙ Setup` tab.
+pub async fn populate_overlay_setup_info(
+    snapshot: &Arc<Mutex<OverlaySnapshot>>,
+    config_dir: Option<&Path>,
+    probe_live_mic: bool,
+    mic_summary_override: Option<String>,
+) {
+    let Ok(diag) =
+        collect_setup_diagnostics_inner(config_dir, probe_live_mic, mic_summary_override).await
+    else {
+        return;
+    };
+    let harnesses = diag
+        .harnesses
+        .iter()
+        .map(|h| {
+            let label = if h.headline {
+                format!("{} ★", h.display_name)
+            } else {
+                h.display_name.to_string()
+            };
+            (label, h.is_installed())
+        })
+        .collect();
+    let launch_hint = diag.recommended_launch_command();
+    let recommended_lane = if diag.recommended_lane_ready {
+        format!("{} (ready)", diag.recommended_lane_label)
+    } else {
+        format!("{} (needs key)", diag.recommended_lane_label)
+    };
+
+    if let Ok(mut snap) = snapshot.lock() {
+        let prev_feedback = std::mem::take(&mut snap.setup.feedback);
+        snap.setup = OverlaySetupInfo {
+            harnesses,
+            mic_health: diag.mic_health_summary,
+            recommended_lane,
+            has_gemini_key: diag.has_gemini_key,
+            has_xai_key: diag.has_xai_key,
+            has_local_stt: diag.has_local_stt,
+            zed_detected: diag.zed_detected,
+            launch_hint,
+            feedback: prev_feedback,
+        };
+    }
+}
+
+/// Handles setup-tab GUI actions (`SaveApiKey`, `WireZed`, `InstallDesktopLauncher`) directly,
+/// updating `snapshot.setup.feedback` without ever printing or logging raw secret values.
+///
+/// Returns `None` when consumed, or `Some(other)` for normal control actions.
+pub fn handle_overlay_setup_action(
+    action: OverlayAction,
+    snapshot: &Arc<Mutex<OverlaySnapshot>>,
+    config_dir: Option<&Path>,
+) -> Option<OverlayAction> {
+    match action {
+        OverlayAction::SaveApiKey { env_key, value } => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                if let Ok(mut snap) = snapshot.lock() {
+                    snap.setup.feedback = format!("⚠️ Paste a non-empty {env_key} first.");
+                }
+                return None;
+            }
+            match save_env_key(config_dir, &env_key, trimmed) {
+                Ok(path) => {
+                    if let Ok(mut snap) = snapshot.lock() {
+                        if env_key == "GEMINI_API_KEY" {
+                            snap.setup.has_gemini_key = true;
+                        } else if env_key == "XAI_API_KEY" {
+                            snap.setup.has_xai_key = true;
+                        }
+                        snap.setup.feedback =
+                            format!("✅ Saved {env_key} (chmod 0600) -> {}", path.display());
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut snap) = snapshot.lock() {
+                        snap.setup.feedback = format!("⚠️ Failed to save {env_key}: {err}");
+                    }
+                }
+            }
+            None
+        }
+        OverlayAction::WireZed => {
+            let harnesses = detect_harnesses();
+            let primary = harnesses.iter().find(|h| h.is_installed());
+            let agent_cmd = primary
+                .map(|h| h.full_agent_cmd())
+                .unwrap_or_else(|| vec!["agy".into(), "acp".into(), "--disable-telemetry".into()]);
+            let label = match primary {
+                Some(h) => format!("VibeBridge ({})", h.display_name),
+                None => "VibeBridge (Antigravity)".into(),
+            };
+            let msg = match default_zed_settings_path() {
+                Some(zed_path) => {
+                    match wire_zed_agent_server(
+                        &zed_path,
+                        &current_vibebridge_bin_path(),
+                        &label,
+                        &agent_cmd,
+                    ) {
+                        Ok(out) => {
+                            if let Ok(mut snap) = snapshot.lock() {
+                                snap.setup.zed_detected = true;
+                            }
+                            format!("✅ Wired \"{}\" into Zed (backup saved)!", out.server_name)
+                        }
+                        Err(err) => format!("⚠️ Zed wiring failed: {err}"),
+                    }
+                }
+                None => "⚠️ Could not resolve Zed settings path (HOME unset).".into(),
+            };
+            if let Ok(mut snap) = snapshot.lock() {
+                snap.setup.feedback = msg;
+            }
+            None
+        }
+        OverlayAction::InstallDesktopLauncher => {
+            let harnesses = detect_harnesses();
+            let agent_cmd = harnesses
+                .iter()
+                .find(|h| h.is_installed())
+                .map(|h| h.full_agent_cmd())
+                .unwrap_or_else(|| vec!["agy".into(), "acp".into(), "--disable-telemetry".into()]);
+            let msg = match default_linux_applications_dir() {
+                Some(apps_dir) => match install_linux_desktop_entry(
+                    &apps_dir,
+                    &current_vibebridge_bin_path(),
+                    Some(&agent_cmd),
+                ) {
+                    Ok(path) => format!("✅ App menu launcher installed -> {}", path.display()),
+                    Err(err) => format!("⚠️ App menu install failed: {err}"),
+                },
+                None => "⚠️ Could not resolve ~/.local/share/applications.".into(),
+            };
+            if let Ok(mut snap) = snapshot.lock() {
+                snap.setup.feedback = msg;
+            }
+            None
+        }
+        other => Some(other),
     }
 }
 
@@ -1516,16 +1671,40 @@ async fn run_voice_start_inner(
 
     let (control_tx, control_rx) = mpsc::channel::<VoiceControlKey>(32);
 
-    // Bridge floating overlay button clicks -> VoiceControlKey channel!
+    // Bridge floating overlay button clicks -> VoiceControlKey channel + Setup actions!
     let overlay_snapshot = if let Some(binding) = overlay_binding {
+        let setup_snap = Arc::clone(&binding.snapshot);
+        let setup_cfg_dir = opts.config_dir.clone();
+        let mic_summary = mic_notice.clone().or_else(|| {
+            if opts.no_audio {
+                Some("Audio disabled (--no-audio)".into())
+            } else {
+                Some("Default mic healthy".into())
+            }
+        });
+        tokio::spawn(async move {
+            populate_overlay_setup_info(&setup_snap, setup_cfg_dir.as_deref(), false, mic_summary)
+                .await;
+        });
+
         let mut action_rx = binding.action_rx;
         let ctrl_from_overlay = control_tx.clone();
+        let snap_for_actions = Arc::clone(&binding.snapshot);
+        let cfg_dir_for_actions = opts.config_dir.clone();
         tokio::spawn(async move {
             while let Some(action) = action_rx.recv().await {
-                let key = overlay_action_to_control_key(action);
-                let is_quit = matches!(key, VoiceControlKey::Quit);
-                if ctrl_from_overlay.send(key).await.is_err() || is_quit {
-                    break;
+                let Some(remaining) = handle_overlay_setup_action(
+                    action,
+                    &snap_for_actions,
+                    cfg_dir_for_actions.as_deref(),
+                ) else {
+                    continue;
+                };
+                if let Some(key) = overlay_action_to_control_key(remaining) {
+                    let is_quit = matches!(key, VoiceControlKey::Quit);
+                    if ctrl_from_overlay.send(key).await.is_err() || is_quit {
+                        break;
+                    }
                 }
             }
         });
@@ -1576,19 +1755,21 @@ async fn run_voice_start_inner(
     result
 }
 
-/// Standalone live-mic preview driver for `vibebridge overlay` (no ACP worker or cloud key needed!).
+/// Standalone live-mic preview & GUI setup driver for `vibebridge overlay` and `vibebridge setup --gui`.
 ///
 /// Auto-heals PipeWire DC-railed mics, runs RNNoise neural VAD, feeds 4-band audio energy directly
-/// into the 60fps WGSL shader orb, and lets users test all Boomer Drawer controls locally.
+/// into the 60fps WGSL shader orb, and handles live Boomer Setup actions (API keys, Zed, desktop icon).
 pub async fn run_overlay_mic_preview(
     snapshot: Arc<Mutex<OverlaySnapshot>>,
     mut action_rx: mpsc::Receiver<OverlayAction>,
     capture_device: Option<String>,
     vad_prob: f32,
     no_audio: bool,
+    config_dir: Option<PathBuf>,
 ) -> Result<()> {
     let mut mic_rx: Option<mpsc::Receiver<Vec<u8>>> = None;
     let mut mic_note = String::from("Preview mode — speak to watch the 60fps WGSL orb react!");
+    let mut mic_health_summary = String::from("Audio preview disabled (--no-audio)");
 
     if !no_audio {
         match AudioBackendKind::detect() {
@@ -1596,7 +1777,10 @@ pub async fn run_overlay_mic_preview(
                 let sel =
                     select_healthy_capture_device(audio_kind, capture_device.as_deref()).await;
                 if let Some(note) = sel.notice {
+                    mic_health_summary = note.clone();
                     mic_note = note;
+                } else {
+                    mic_health_summary = format!("Default {:?} mic healthy", audio_kind);
                 }
                 match MicCaptureStream::start(audio_kind, sel.device.as_deref()) {
                     Ok(mut mic) => {
@@ -1612,12 +1796,14 @@ pub async fn run_overlay_mic_preview(
                         mic_rx = Some(rx);
                     }
                     Err(err) => {
+                        mic_health_summary = format!("Mic capture unavailable ({err})");
                         mic_note =
                             format!("Mic capture unavailable ({err}); visual preview active.");
                     }
                 }
             }
             Err(err) => {
+                mic_health_summary = format!("Audio backend unavailable ({err})");
                 mic_note = format!("Audio backend unavailable ({err}); visual preview active.");
             }
         }
@@ -1629,6 +1815,14 @@ pub async fn run_overlay_mic_preview(
             "No ACP worker attached (run `voice start --overlay -- agy acp`)".into();
         snap.status_line = mic_note;
     }
+
+    populate_overlay_setup_info(
+        &snapshot,
+        config_dir.as_deref(),
+        false,
+        Some(mic_health_summary),
+    )
+    .await;
 
     let mut filter = NeuralVoiceFilter::new(vad_prob);
     let mut mic_muted = false;
@@ -1663,6 +1857,9 @@ pub async fn run_overlay_mic_preview(
             }
             maybe_act = action_rx.recv() => {
                 let Some(act) = maybe_act else { break };
+                let Some(act) = handle_overlay_setup_action(act, &snapshot, config_dir.as_deref()) else {
+                    continue;
+                };
                 match act {
                     OverlayAction::SpaceInterruptOrMute => {
                         mic_muted = !mic_muted;
@@ -1714,7 +1911,10 @@ pub async fn run_overlay_mic_preview(
                     }
                     OverlayAction::EnterDispatchNow
                     | OverlayAction::ApprovePermission
-                    | OverlayAction::DenyPermission => {}
+                    | OverlayAction::DenyPermission
+                    | OverlayAction::SaveApiKey { .. }
+                    | OverlayAction::WireZed
+                    | OverlayAction::InstallDesktopLauncher => {}
                     OverlayAction::Quit => break,
                 }
             }
