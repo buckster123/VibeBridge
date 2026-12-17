@@ -5,5 +5,9 @@
 
 pub mod audio;
 pub mod duplex;
+pub mod engine;
 pub mod env;
+pub mod gemini_live;
 pub mod hardware;
+pub mod local_cascade;
+pub mod realtime_ws;
