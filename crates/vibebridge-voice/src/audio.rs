@@ -681,7 +681,7 @@ mod cpal_native {
     };
     use anyhow::{Context, Result, anyhow, bail};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+    use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
