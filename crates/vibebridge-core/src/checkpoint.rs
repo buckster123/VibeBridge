@@ -5,7 +5,7 @@
 //! real `HEAD`, commit log, and staged `.git/index` hunks are NEVER altered.
 //! Inside plain non-Git folders, transparently initializes a bare `.vibe/shadow.git` store.
 
-use crate::radar::confine_path;
+use crate::radar::{canonicalize_clean, confine_path};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -52,8 +52,7 @@ impl CheckpointManager {
     /// if present or transparently creating `.vibe/shadow.git` in plain folders.
     pub fn init(workspace_root: impl Into<PathBuf>) -> Result<Self> {
         let raw_root = workspace_root.into();
-        let work_tree = raw_root
-            .canonicalize()
+        let work_tree = canonicalize_clean(&raw_root)
             .with_context(|| format!("workspace root {:?} does not exist", raw_root))?;
 
         let git_check = Command::new("git")

@@ -152,8 +152,7 @@ pub fn default_data_dir() -> Result<PathBuf> {
 /// Computes a stable, compact FNV-1a 64-bit hex workspace identifier for scoping personal slang.
 #[must_use]
 pub fn workspace_hash(workspace_root: &Path) -> String {
-    let normalized = workspace_root
-        .canonicalize()
+    let normalized = crate::radar::canonicalize_clean(workspace_root)
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     let bytes = normalized.to_string_lossy();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
