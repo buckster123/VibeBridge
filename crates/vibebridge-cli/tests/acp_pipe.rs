@@ -586,3 +586,59 @@ async fn direct_mode_still_tracks_breadcrumbs_and_cancel_stashes_aborted_turn() 
 
     harness.conductor_task.abort();
 }
+
+#[tokio::test]
+async fn slash_undo_over_acp_restores_real_shadow_checkpoint_with_zero_worker_tokens() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = tmp.path().join("hero.rs");
+    std::fs::write(&file, "const JUMP_MS: u32 = 120;\n").unwrap();
+
+    // Capture a pre-turn shadow checkpoint in this plain (non-git) workspace.
+    let mgr = vibebridge_core::checkpoint::CheckpointManager::init(tmp.path()).unwrap();
+    mgr.create_snapshot("before floaty jump tweak").unwrap();
+    std::fs::write(&file, "const JUMP_MS: u32 = 9999; // garbanzo\n").unwrap();
+
+    let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig::default()).await;
+    let agent_state = Arc::clone(&harness.agent_state);
+    let cwd = tmp.path().to_path_buf();
+
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        Client
+            .v1()
+            .name("undo-client")
+            .connect_with(client_stream, async move |cx| {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let sid = cx
+                    .send_request(NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?
+                    .session_id;
+
+                let resp = cx
+                    .send_request(PromptRequest::new(
+                        sid,
+                        vec![ContentBlock::Text(TextContent::new("/undo"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+                assert!(
+                    agent_state.lock().unwrap().received_prompts.is_empty(),
+                    "worker must receive zero tokens on /undo"
+                );
+                Ok(())
+            })
+            .await
+            .expect("client connection succeeded");
+    })
+    .await
+    .expect("test timed out");
+
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "const JUMP_MS: u32 = 120;\n"
+    );
+    harness.conductor_task.abort();
+}
