@@ -128,6 +128,9 @@ impl CheckpointManager {
     fn base_git(&self) -> Command {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.work_tree);
+        // Preserve exact byte-for-byte file contents (prevent Windows `core.autocrlf=true`
+        // from silently rewriting LF <-> CRLF during shadow snapshot or restore!).
+        cmd.args(["-c", "core.autocrlf=false"]);
         if let Some(git_dir) = &self.shadow_git_dir {
             cmd.arg("--git-dir").arg(git_dir);
             cmd.arg("--work-tree").arg(&self.work_tree);
