@@ -1,0 +1,16 @@
+[package]
+name = "vibebridge-overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Frameless always-on-top audio-reactive WGSL shader orb and expandable Boomer Control HUD for VibeBridge."
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+eframe.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+vibebridge-core = { path = "../vibebridge-core" }

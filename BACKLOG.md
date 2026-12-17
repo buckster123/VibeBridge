@@ -23,7 +23,14 @@
 
 ---
 
-## Post-v0.2 parking
+## v0.3 — S7 Floating Audio-Reactive WGSL Overlay & Boomer Control HUD
+
+- [x] **S7a — Floating Overlay Crate & WGSL Orb Shader** *(2026-12-17)*: Amended `docs/CHARTER.md` with binding decision `D12` and authored `docs/overlay-design.md`. Created `crates/vibebridge-overlay` (`eframe` `0.33` `wgpu` + Wayland + X11, `bytemuck`) with 64-byte aligned `OrbUniforms`, `<0.05ms` 4-band Goertzel vocal energy analyzer, embedded 60fps liquid-mirror plasma shader (`shaders/orb.wgsl` with harmonic ripples, draining amber staging countdown arc, emerald worker orbit, crimson barge-in shockwave, and premultiplied alpha transparency), zero-GPU `paint_vector_orb` fallback, and frameless always-on-top draggable orb expanding on click/right-click/hover into the full Boomer Control Drawer (1:1 button parity for `Mute/Cut`, `Send Now`, `Stop Worker`, `Undo Garbanzo`, `Coach/Ghost/Direct`, `Allow/Deny`, hybrid quick-type prompt, `Shader ON/OFF`, `Hover`, `Pin`, `Quit`).
+- [ ] **S7b — Live `--overlay` Voice Wiring & Standalone Preview**: Wire `--overlay` and `--no-shader` into `vibebridge voice start --overlay -- <agent-cmd>` (OS main-thread `eframe` + background tokio voice/ACP runtime) plus standalone `vibebridge overlay` live mic preview, live Wayland + Radeon 840M visual verification, release binary rebuild, and README polish.
+
+---
+
+## Post-v0.3 parking
 
 - **ACP v2 Protocol Router**: Dual v1/v2 `Proxy.protocol_router()` once ACP v2 exits `unstable_protocol_v2` and major editors adopt it.
 - **Community Pack Registry / `vibebridge pack add`**: Pull shareable domain packs (Godot, Roblox/Luau, Audio DSP, Music/Shaders) from Git URLs.
