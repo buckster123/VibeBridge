@@ -1,13 +1,13 @@
-//! VibeBridge CLI entrypoint — single binary supporting `wrap`, `proxy`, `dry-run`, `init-pack`, `radar`, and `checkpoint`.
+//! VibeBridge CLI entrypoint — single binary supporting `wrap`, `proxy`, `dry-run`, `init-pack`, `radar`, `checkpoint`, `vocab`, and `list-packs`.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use vibebridge_cli::proxy::{VibeBridgeProxyConfig, run_proxy, run_wrap};
 use vibebridge_core::checkpoint::CheckpointManager;
 use vibebridge_core::config::{CheckpointPolicy, ProviderKind, ProxyMode, TranspilerConfig};
+use vibebridge_core::ledger::{Ledger, workspace_hash};
 use vibebridge_core::packs::{init_repo_pack, load_builtin_packs, load_repo_pack, resolve_packs};
 use vibebridge_core::radar::scan_workspace;
 use vibebridge_core::transpiler::{
@@ -60,6 +60,10 @@ struct Cli {
     )]
     harness_bin: String,
 
+    /// Override directory for local SQLite mastery ledger (`ledger.db`).
+    #[arg(long, env = "VIBEBRIDGE_DATA_DIR", global = true)]
+    data_dir: Option<PathBuf>,
+
     /// Extra domain packs to activate (repeatable, e.g. --pack rage-director).
     #[arg(long = "pack", global = true)]
     packs: Vec<String>,
@@ -78,7 +82,7 @@ enum Command {
     },
     /// Run strictly as a composable ACP Proxy.v1() component inside an external conductor chain.
     Proxy,
-    /// Run Repo Radar + Pack Merger + Frontline Transpiler locally without spawning a worker agent.
+    /// Run Repo Radar + Pack Merger + SQLite Ledger + Frontline Transpiler locally without spawning a worker agent.
     DryRun {
         /// Raw sensory prompt to transpile.
         prompt: String,
@@ -88,6 +92,9 @@ enum Command {
         /// Emit raw `TranspileDecision` JSON instead of formatted terminal output.
         #[arg(long)]
         json: bool,
+        /// Do not read or mutate the local SQLite mastery ledger during this dry-run.
+        #[arg(long)]
+        no_ledger: bool,
     },
     /// Generate a starter `.vibe/pack.toml` tailored to the current workspace.
     InitPack {
@@ -112,6 +119,8 @@ enum Command {
         #[command(subcommand)]
         action: CheckpointAction,
     },
+    /// Inspect personal Faded Scaffolding vocabulary mastery progress (`ledger.db`).
+    Vocab,
     /// List compiled-in Tier 1 domain packs.
     ListPacks,
 }
@@ -167,6 +176,7 @@ async fn main() -> Result<()> {
         checkpoint_override: cli.checkpoint,
         extra_packs: cli.packs.clone(),
         transpiler: transpiler_cfg.clone(),
+        data_dir_override: cli.data_dir.clone(),
         backend_override: None,
     };
 
@@ -180,6 +190,36 @@ async fn main() -> Result<()> {
                     pack.vocab_curriculum.len(),
                     pack.pack.description
                 );
+            }
+            Ok(())
+        }
+        Command::Vocab => {
+            let ledger = Ledger::open_in_dir(cli.data_dir.as_deref())?;
+            let stats = ledger.stats()?;
+            println!(
+                "VibeBridge Mastery Ledger — Adopted: {} | Introduced: {} | Unseen: {} | Personal Slang: {}",
+                stats.adopted, stats.introduced, stats.unseen, stats.personal_slang_count
+            );
+            let records = ledger.list_vocab()?;
+            if records.is_empty() {
+                println!(
+                    "(No vocabulary tracked yet — run `vibebridge dry-run` or `vibebridge wrap`.)"
+                );
+            } else {
+                println!(
+                    "{:<28} {:<14} {:<11} {:>7} {:>6}",
+                    "TERM", "DOMAIN", "STAGE", "MIRRORS", "USED"
+                );
+                for rec in records {
+                    println!(
+                        "{:<28} {:<14} {:<11} {:>7} {:>6}",
+                        rec.term,
+                        rec.domain,
+                        rec.stage.as_str(),
+                        rec.mirror_count,
+                        rec.user_used_count
+                    );
+                }
             }
             Ok(())
         }
@@ -246,7 +286,12 @@ async fn main() -> Result<()> {
         }
         Command::Wrap { agent_cmd } => run_wrap(proxy_config, agent_cmd).await,
         Command::Proxy => run_proxy(proxy_config).await,
-        Command::DryRun { prompt, cwd, json } => {
+        Command::DryRun {
+            prompt,
+            cwd,
+            json,
+            no_ledger,
+        } => {
             let root = resolve_cwd(cwd)?;
             let radar = scan_workspace(&root)?;
             let builtins = load_builtin_packs()?;
@@ -257,17 +302,45 @@ async fn main() -> Result<()> {
                 }
             }
             let repo_pack = load_repo_pack(&root)?;
-            let merged =
-                resolve_packs(&builtins, &requested, repo_pack.as_ref(), &BTreeMap::new())?;
-            let active_vocab: Vec<ActiveVocabItem> = merged
-                .vocab_curriculum
-                .iter()
+
+            let ws_hash = workspace_hash(&root);
+            let ledger = if no_ledger {
+                None
+            } else {
+                Some(Ledger::open_in_dir(cli.data_dir.as_deref())?)
+            };
+            let personal_slang = ledger
+                .as_ref()
+                .map(|l| l.load_personal_slang(&ws_hash))
+                .transpose()?
+                .unwrap_or_default();
+
+            let merged = resolve_packs(&builtins, &requested, repo_pack.as_ref(), &personal_slang)?;
+            let primary_domain = merged
+                .active_pack_names
+                .first()
                 .cloned()
-                .map(|entry| ActiveVocabItem {
-                    entry,
-                    stage: "unseen".to_string(),
-                })
-                .collect();
+                .unwrap_or_else(|| "general".to_string());
+
+            let mut newly_graduated = Vec::new();
+            let (active_vocab, adopted_vocab) = if let Some(ref l) = ledger {
+                l.seed_curriculum(&primary_domain, &merged.vocab_curriculum)?;
+                newly_graduated = l.scan_and_promote_user_prompt(&prompt)?;
+                l.build_vocab_context(&merged)?
+            } else {
+                (
+                    merged
+                        .vocab_curriculum
+                        .iter()
+                        .cloned()
+                        .map(|entry| ActiveVocabItem {
+                            entry,
+                            stage: "unseen".to_string(),
+                        })
+                        .collect(),
+                    Vec::new(),
+                )
+            };
 
             let input = TranspileInput {
                 mode: cli.mode,
@@ -275,7 +348,7 @@ async fn main() -> Result<()> {
                 repo_radar_xml: radar.render_xml(),
                 merged_pack: merged.clone(),
                 active_vocab,
-                adopted_vocab: Vec::new(),
+                adopted_vocab,
                 recent_files: Vec::new(),
                 clarify_scratchpad: Vec::new(),
                 aborted_turn: None,
@@ -292,6 +365,25 @@ async fn main() -> Result<()> {
             };
 
             let decision = backend.transpile(&input).await?;
+
+            let mut updated_vocab_record = None;
+            if let Some(ref l) = ledger
+                && let TranspileDecision::Dispatch {
+                    ref surfaced_vocab_term,
+                    ref learned_slang,
+                    ..
+                } = decision
+            {
+                if cli.mode == ProxyMode::Coach
+                    && let Some(term) = surfaced_vocab_term
+                {
+                    updated_vocab_record = l.record_surfaced_term(term, &primary_domain)?;
+                }
+                if let Some(slang) = learned_slang {
+                    l.upsert_personal_slang(&slang.phrase, &slang.technical_spec, Some(&ws_hash))?;
+                }
+            }
+
             if json {
                 println!("{}", serde_json::to_string_pretty(&decision)?);
                 return Ok(());
@@ -303,6 +395,12 @@ async fn main() -> Result<()> {
                 cli.mode,
                 merged.active_pack_names.join(", ")
             );
+            if !newly_graduated.is_empty() {
+                println!(
+                    "Graduated to Adopted (you used it naturally!): {}",
+                    newly_graduated.join(", ")
+                );
+            }
             println!("---");
             match decision {
                 TranspileDecision::Dispatch {
@@ -318,7 +416,16 @@ async fn main() -> Result<()> {
                     );
                     println!("Live Mirror: 🪞 {live_mirror}");
                     if let Some(term) = surfaced_vocab_term {
-                        println!("Vocab Taught (Rule of One): {term}");
+                        if let Some(rec) = updated_vocab_record {
+                            println!(
+                                "Vocab Taught (Rule of One): {} [stage={}, mirrors={}]",
+                                term,
+                                rec.stage.as_str(),
+                                rec.mirror_count
+                            );
+                        } else {
+                            println!("Vocab Taught (Rule of One): {term}");
+                        }
                     }
                     if let Some(slang) = learned_slang {
                         println!(

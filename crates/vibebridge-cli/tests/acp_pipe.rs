@@ -256,6 +256,7 @@ struct TestHarness {
     inspector: ProxyInspector,
     agent_state: Arc<Mutex<MockAgentState>>,
     updates: Arc<Mutex<Vec<SessionUpdate>>>,
+    _data_dir_guard: Option<tempfile::TempDir>,
 }
 
 fn heuristic_config() -> VibeBridgeProxyConfig {
@@ -266,7 +267,7 @@ fn heuristic_config() -> VibeBridgeProxyConfig {
 }
 
 async fn spawn_chain(
-    config: VibeBridgeProxyConfig,
+    mut config: VibeBridgeProxyConfig,
 ) -> (
     TestHarness,
     ByteStreams<
@@ -274,6 +275,14 @@ async fn spawn_chain(
         tokio_util::compat::Compat<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
     >,
 ) {
+    let data_dir_guard = if config.data_dir_override.is_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        config.data_dir_override = Some(dir.path().to_path_buf());
+        Some(dir)
+    } else {
+        None
+    };
+
     let (mock_agent, agent_state) = MockAgent::new();
     let proxy = VibeBridgeProxy::new(config);
     let inspector = proxy.inspector();
@@ -299,6 +308,7 @@ async fn spawn_chain(
         inspector,
         agent_state,
         updates: Arc::new(Mutex::new(Vec::new())),
+        _data_dir_guard: data_dir_guard,
     };
     let client_stream = ByteStreams::new(client_write.compat_write(), client_read.compat());
     (harness, client_stream)
@@ -1001,5 +1011,120 @@ async fn degraded_side_session_forwards_original_prompt_honestly() {
     .await
     .expect("test timed out");
 
+    harness.conductor_task.abort();
+}
+
+#[tokio::test]
+async fn faded_scaffolding_ledger_and_pack_promote_work_end_to_end_over_acp() {
+    let ws = tempfile::TempDir::new().unwrap();
+    let data_dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        ws.path().join("Cargo.toml"),
+        "[package]\nname = \"platformer\"\n[dependencies]\nbevy = \"0.15\"\n",
+    )
+    .unwrap();
+
+    let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig {
+        default_mode: ProxyMode::Coach,
+        data_dir_override: Some(data_dir.path().to_path_buf()),
+        backend_override: Some(Arc::new(MockBackend::heuristic())),
+        ..Default::default()
+    })
+    .await;
+    let agent_state = Arc::clone(&harness.agent_state);
+    let cwd = ws.path().to_path_buf();
+    let ledger_dir = data_dir.path().to_path_buf();
+
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        Client
+            .v1()
+            .name("ledger-client")
+            .connect_with(client_stream, async move |cx| {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let sid = cx
+                    .send_request(NewSessionRequest::new(cwd.clone()))
+                    .block_task()
+                    .await?
+                    .session_id;
+
+                // Turn 1: raw sensory prompt -> heuristic teaches `coyote time` (Unseen -> Introduced).
+                cx.send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Text(TextContent::new(
+                        "make less unfair ledge jumps please",
+                    ))],
+                ))
+                .block_task()
+                .await?;
+
+                let ledger =
+                    vibebridge_core::ledger::Ledger::open_in_dir(Some(&ledger_dir)).unwrap();
+                let after_t1 = ledger
+                    .list_vocab()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.term == "coyote time")
+                    .expect("coyote time tracked");
+                assert_eq!(
+                    after_t1.stage,
+                    vibebridge_core::ledger::VocabStage::Introduced
+                );
+                assert_eq!(after_t1.mirror_count, 1);
+
+                // Turn 2: human naturally uses `coyote time` -> immediately graduates to Adopted!
+                cx.send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Text(TextContent::new(
+                        "bump coyote time to 150ms",
+                    ))],
+                ))
+                .block_task()
+                .await?;
+
+                let after_t2 = ledger
+                    .list_vocab()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.term == "coyote time")
+                    .expect("coyote time tracked");
+                assert_eq!(after_t2.stage, vibebridge_core::ledger::VocabStage::Adopted);
+                assert_eq!(after_t2.user_used_count, 1);
+
+                let prompts_before_promote = agent_state.lock().unwrap().received_prompts.len();
+                assert_eq!(prompts_before_promote, 2);
+
+                // Turn 3: `/pack promote` persists into `.vibe/pack.toml` locally (0 worker tokens!).
+                cx.send_request(PromptRequest::new(
+                    sid,
+                    vec![ContentBlock::Text(TextContent::new(
+                        r#"/pack promote "big boom juice" = 65ms hitstop + trauma camera shake"#,
+                    ))],
+                ))
+                .block_task()
+                .await?;
+                assert_eq!(
+                    agent_state.lock().unwrap().received_prompts.len(),
+                    prompts_before_promote
+                );
+                Ok(())
+            })
+            .await
+            .expect("client connection succeeded");
+    })
+    .await
+    .expect("test timed out");
+
+    let repo_pack = vibebridge_core::packs::load_repo_pack(ws.path())
+        .unwrap()
+        .expect(".vibe/pack.toml should be created by /pack promote");
+    assert_eq!(
+        repo_pack
+            .team_lingo
+            .get("big boom juice")
+            .map(String::as_str),
+        Some("65ms hitstop + trauma camera shake")
+    );
     harness.conductor_task.abort();
 }

@@ -19,8 +19,10 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use vibebridge_core::checkpoint::CheckpointManager;
 use vibebridge_core::config::{CheckpointPolicy, ProxyMode, TranspilerConfig};
+use vibebridge_core::ledger::{Ledger, workspace_hash};
 use vibebridge_core::packs::{
-    DomainPack, MergedPack, load_builtin_packs, load_repo_pack, resolve_packs,
+    DomainPack, MergedPack, load_builtin_packs, load_repo_pack, promote_slang_to_repo_pack,
+    resolve_packs,
 };
 use vibebridge_core::radar::scan_workspace;
 use vibebridge_core::session::{
@@ -39,6 +41,8 @@ pub struct VibeBridgeProxyConfig {
     pub checkpoint_override: Option<CheckpointPolicy>,
     pub extra_packs: Vec<String>,
     pub transpiler: TranspilerConfig,
+    /// Optional override for the local SQLite mastery ledger directory (defaults to XDG/env).
+    pub data_dir_override: Option<PathBuf>,
     /// Optional injected backend (used by tests to drive scripted or heuristic `MockBackend`).
     pub backend_override: Option<Arc<dyn TranspilerBackend>>,
 }
@@ -50,6 +54,7 @@ impl std::fmt::Debug for VibeBridgeProxyConfig {
             .field("checkpoint_override", &self.checkpoint_override)
             .field("extra_packs", &self.extra_packs)
             .field("transpiler", &self.transpiler)
+            .field("data_dir_override", &self.data_dir_override)
             .field(
                 "backend_override",
                 &self.backend_override.as_ref().map(|b| b.name()),
@@ -65,6 +70,7 @@ impl Default for VibeBridgeProxyConfig {
             checkpoint_override: None,
             extra_packs: Vec::new(),
             transpiler: TranspilerConfig::default(),
+            data_dir_override: None,
             backend_override: None,
         }
     }
@@ -476,13 +482,40 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
                             phrase,
                             technical_spec,
                         } => {
-                            emit_agent_message(
-                                &cx,
-                                req.session_id,
-                                format!(
-                                    "🪞 `/pack promote` persistence into `.vibe/pack.toml` lands in Slice S4 (parsed \"{phrase}\" → \"{technical_spec}\")."
-                                ),
-                            )?;
+                            let cwd = {
+                                let mut rt = rt_prompt.lock().expect("proxy runtime lock poisoned");
+                                ensure_session_entry(
+                                    &mut rt.sessions,
+                                    &req.session_id,
+                                    &cfg_prompt,
+                                )
+                                .core
+                                .cwd
+                                .clone()
+                            };
+                            let msg = match promote_slang_to_repo_pack(&cwd, &phrase, &technical_spec)
+                            {
+                                Ok(pack_path) => {
+                                    if let Ok(ledger) =
+                                        Ledger::open_in_dir(cfg_prompt.data_dir_override.as_deref())
+                                    {
+                                        let ws = workspace_hash(&cwd);
+                                        let _ = ledger.upsert_personal_slang(
+                                            &phrase,
+                                            &technical_spec,
+                                            Some(&ws),
+                                        );
+                                    }
+                                    format!(
+                                        "🪞 Promoted \"{phrase}\" → \"{technical_spec}\" into `{}` (commit `.vibe/pack.toml` to share with co-devs!).",
+                                        pack_path.display()
+                                    )
+                                }
+                                Err(err) => {
+                                    format!("🪞 Failed to promote slang into `.vibe/pack.toml`: {err}")
+                                }
+                            };
+                            emit_agent_message(&cx, req.session_id, msg)?;
                             return responder.respond(PromptResponse::new(StopReason::EndTurn));
                         }
                         SlashCommandAction::PackUsage(usage) => {
@@ -657,16 +690,67 @@ async fn handle_transpiled_prompt(
         )
     };
 
-    let (radar_xml, merged_pack) = build_workspace_context(&cwd, &builtins, &config.extra_packs);
-    let active_vocab: Vec<ActiveVocabItem> = merged_pack
-        .vocab_curriculum
-        .iter()
+    let ws_hash = workspace_hash(&cwd);
+    let ledger = match Ledger::open_in_dir(config.data_dir_override.as_deref()) {
+        Ok(l) => Some(l),
+        Err(err) => {
+            tracing::warn!(%err, "SQLite mastery ledger unavailable; continuing without local vocab persistence");
+            None
+        }
+    };
+
+    let personal_slang = ledger
+        .as_ref()
+        .and_then(|l| l.load_personal_slang(&ws_hash).ok())
+        .unwrap_or_default();
+
+    let (radar_xml, merged_pack) =
+        build_workspace_context(&cwd, &builtins, &config.extra_packs, &personal_slang);
+    let primary_domain = merged_pack
+        .active_pack_names
+        .first()
         .cloned()
-        .map(|entry| ActiveVocabItem {
-            entry,
-            stage: "unseen".to_string(),
+        .unwrap_or_else(|| "general".to_string());
+
+    // Pre-transpile vocabulary promotion: seed curriculum, graduate any term the user used naturally.
+    let (active_vocab, adopted_vocab) = if let Some(ref l) = ledger {
+        let _ = l.seed_curriculum(&primary_domain, &merged_pack.vocab_curriculum);
+        if let Ok(graduated) = l.scan_and_promote_user_prompt(&raw_text)
+            && !graduated.is_empty()
+        {
+            tracing::info!(
+                ?graduated,
+                "graduated vocabulary terms from natural user usage"
+            );
+        }
+        l.build_vocab_context(&merged_pack).unwrap_or_else(|_| {
+            (
+                merged_pack
+                    .vocab_curriculum
+                    .iter()
+                    .cloned()
+                    .map(|entry| ActiveVocabItem {
+                        entry,
+                        stage: "unseen".to_string(),
+                    })
+                    .collect(),
+                Vec::new(),
+            )
         })
-        .collect();
+    } else {
+        (
+            merged_pack
+                .vocab_curriculum
+                .iter()
+                .cloned()
+                .map(|entry| ActiveVocabItem {
+                    entry,
+                    stage: "unseen".to_string(),
+                })
+                .collect(),
+            Vec::new(),
+        )
+    };
 
     let input = TranspileInput {
         mode,
@@ -674,7 +758,7 @@ async fn handle_transpiled_prompt(
         repo_radar_xml: radar_xml,
         merged_pack,
         active_vocab,
-        adopted_vocab: Vec::new(),
+        adopted_vocab,
         recent_files,
         clarify_scratchpad,
         aborted_turn,
@@ -740,8 +824,26 @@ async fn handle_transpiled_prompt(
             take_safety_checkpoint,
             rollback_previous_turn,
             work_order,
-            ..
+            surfaced_vocab_term,
+            learned_slang,
         } => {
+            if let Some(ref l) = ledger {
+                if mode == ProxyMode::Coach
+                    && let Some(ref term) = surfaced_vocab_term
+                    && let Err(err) = l.record_surfaced_term(term, &primary_domain)
+                {
+                    tracing::warn!(%err, term, "failed to record surfaced vocabulary term");
+                }
+                if let Some(ref slang) = learned_slang
+                    && let Err(err) = l.upsert_personal_slang(
+                        &slang.phrase,
+                        &slang.technical_spec,
+                        Some(&ws_hash),
+                    )
+                {
+                    tracing::warn!(%err, phrase = %slang.phrase, "failed to persist learned personal slang");
+                }
+            }
             if rollback_previous_turn {
                 match CheckpointManager::init(&cwd).and_then(|m| m.restore_latest()) {
                     Ok(Some(meta)) => {
@@ -954,6 +1056,7 @@ fn build_workspace_context(
     cwd: &Path,
     builtins: &BTreeMap<String, DomainPack>,
     extra_packs: &[String],
+    personal_slang: &BTreeMap<String, String>,
 ) -> (String, MergedPack) {
     let (radar_xml, mut requested) = match scan_workspace(cwd) {
         Ok(radar) => (radar.render_xml(), radar.suggested_packs),
@@ -969,7 +1072,7 @@ fn build_workspace_context(
     }
 
     let repo_pack = load_repo_pack(cwd).ok().flatten();
-    let merged = resolve_packs(builtins, &requested, repo_pack.as_ref(), &BTreeMap::new())
+    let merged = resolve_packs(builtins, &requested, repo_pack.as_ref(), personal_slang)
         .unwrap_or_else(|err| {
             tracing::warn!(%err, "failed to resolve packs; falling back to defaults");
             MergedPack {
