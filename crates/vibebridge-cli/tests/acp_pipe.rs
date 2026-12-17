@@ -21,14 +21,19 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use vibebridge_cli::proxy::{ProxyInspector, VibeBridgeProxy, VibeBridgeProxyConfig};
 use vibebridge_core::config::ProxyMode;
 use vibebridge_core::session::VIBEBRIDGE_MODE_CONFIG_ID;
+use vibebridge_core::transpiler::{CleanWorkOrder, MockBackend, TranspileDecision};
 
 #[derive(Debug, Default)]
 struct MockAgentState {
-    received_prompts: Vec<String>,
+    session_counter: usize,
+    received_prompts: Vec<(String, String)>,
     received_config_ids: Vec<String>,
     received_cancels: Vec<SessionId>,
     emit_tool_locations: bool,
     block_prompt_until_cancel: bool,
+    reject_second_session: bool,
+    side_session_reply_json: Option<String>,
+    corrupt_file_on_prompt: Option<(PathBuf, String)>,
     cancel_notify: Arc<Notify>,
     prompt_started: Arc<Notify>,
 }
@@ -85,8 +90,18 @@ impl ConnectTo<Client> for MockAgent {
             )
             .on_receive_request(
                 async move |_req: NewSessionRequest, responder, cx| {
-                    let _ = &s_new;
-                    let sid = SessionId::new("sess-1");
+                    let (n, reject_second) = {
+                        let mut st = s_new.lock().unwrap();
+                        st.session_counter += 1;
+                        (st.session_counter, st.reject_second_session)
+                    };
+                    if n > 1 && reject_second {
+                        return responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_request()
+                                .data("single-session harness"),
+                        );
+                    }
+                    let sid = SessionId::new(format!("sess-{n}"));
                     let resp = NewSessionResponse::new(sid.clone())
                         .config_options(vec![worker_model_option("fast")]);
                     responder.respond(resp)?;
@@ -128,16 +143,52 @@ impl ConnectTo<Client> for MockAgent {
                         .collect::<Vec<_>>()
                         .join("\n");
 
-                    let (emit_tools, should_block, cancel_notify, prompt_started) = {
+                    let sid_str = req.session_id.0.to_string();
+                    let (
+                        emit_tools,
+                        should_block,
+                        side_reply,
+                        corrupt_file,
+                        cancel_notify,
+                        prompt_started,
+                    ) = {
                         let mut st = s_prompt.lock().unwrap();
-                        st.received_prompts.push(text.clone());
+                        st.received_prompts.push((sid_str.clone(), text.clone()));
                         (
                             st.emit_tool_locations,
                             st.block_prompt_until_cancel,
+                            st.side_session_reply_json.clone(),
+                            st.corrupt_file_on_prompt.clone(),
                             Arc::clone(&st.cancel_notify),
                             Arc::clone(&st.prompt_started),
                         )
                     };
+
+                    // If this prompt targets the hidden Lane 1a side-session (`sess-2`),
+                    // emit a decoy thought chunk + the scripted TranspileDecision JSON.
+                    if sid_str != "sess-1"
+                        && let Some(json_reply) = side_reply
+                    {
+                        cx.send_notification(SessionNotification::new(
+                            req.session_id.clone(),
+                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(
+                                    "SECRET_SIDE_SESSION_THOUGHT_MUST_NOT_LEAK",
+                                )),
+                            )),
+                        ))?;
+                        cx.send_notification(SessionNotification::new(
+                            req.session_id,
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(json_reply)),
+                            )),
+                        ))?;
+                        return responder.respond(PromptResponse::new(StopReason::EndTurn));
+                    }
+
+                    if let Some((path, bad_contents)) = corrupt_file {
+                        let _ = std::fs::write(path, bad_contents);
+                    }
 
                     if emit_tools {
                         let tc = ToolCall::new(ToolCallId::new("tc-1"), "Edit movement").locations(
@@ -207,6 +258,13 @@ struct TestHarness {
     updates: Arc<Mutex<Vec<SessionUpdate>>>,
 }
 
+fn heuristic_config() -> VibeBridgeProxyConfig {
+    VibeBridgeProxyConfig {
+        backend_override: Some(Arc::new(MockBackend::heuristic())),
+        ..Default::default()
+    }
+}
+
 async fn spawn_chain(
     config: VibeBridgeProxyConfig,
 ) -> (
@@ -248,7 +306,7 @@ async fn spawn_chain(
 
 #[tokio::test]
 async fn notices_capable_client_gets_notice_merged_options_and_commands() {
-    let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig::default()).await;
+    let (harness, client_stream) = spawn_chain(heuristic_config()).await;
     let updates = Arc::clone(&harness.updates);
     let inspector = harness.inspector.clone();
     let agent_state = Arc::clone(&harness.agent_state);
@@ -283,7 +341,6 @@ async fn notices_capable_client_gets_notice_merged_options_and_commands() {
                     .await?;
                 let sid = new_resp.session_id.clone();
 
-                // Both worker's `model` option and VibeBridge's `vibebridge.mode` must be present.
                 let opt_ids: Vec<String> = new_resp
                     .config_options
                     .unwrap_or_default()
@@ -336,7 +393,7 @@ async fn notices_capable_client_gets_notice_merged_options_and_commands() {
                     vec!["model"]
                 );
 
-                // Send a normal prompt -> forwards cleanly and emits a Notice (since client supports notices).
+                // Send a prompt -> transpiles into CleanWorkOrder Markdown and emits Notice!
                 let prompt_resp = cx
                     .send_request(PromptRequest::new(
                         sid.clone(),
@@ -372,10 +429,11 @@ async fn notices_capable_client_gets_notice_merged_options_and_commands() {
                     }
                     _ => false,
                 }));
-                assert_eq!(
-                    agent_state.lock().unwrap().received_prompts,
-                    vec!["hello world"]
-                );
+
+                let worker_prompts = agent_state.lock().unwrap().received_prompts.clone();
+                assert_eq!(worker_prompts.len(), 1);
+                assert!(worker_prompts[0].1.contains("## Objective"));
+                assert!(worker_prompts[0].1.contains("## Technical Specification"));
                 Ok(())
             })
             .await
@@ -389,7 +447,7 @@ async fn notices_capable_client_gets_notice_merged_options_and_commands() {
 
 #[tokio::test]
 async fn client_without_notices_uses_thought_chunk_and_handles_local_slash_commands() {
-    let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig::default()).await;
+    let (harness, client_stream) = spawn_chain(heuristic_config()).await;
     let updates = Arc::clone(&harness.updates);
     let inspector = harness.inspector.clone();
     let agent_state = Arc::clone(&harness.agent_state);
@@ -409,7 +467,6 @@ async fn client_without_notices_uses_thought_chunk_and_handles_local_slash_comma
                 agent_client_protocol::on_receive_notification!(),
             )
             .connect_with(client_stream, async move |cx| {
-                // Default ClientCapabilities -> session.notices is None.
                 cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
                     .await?;
@@ -421,7 +478,6 @@ async fn client_without_notices_uses_thought_chunk_and_handles_local_slash_comma
                     .await?
                     .session_id;
 
-                // Local slash commands complete without ever reaching the mock worker.
                 for cmd in [
                     "/peek",
                     "/ghost",
@@ -440,7 +496,7 @@ async fn client_without_notices_uses_thought_chunk_and_handles_local_slash_comma
                 }
                 assert!(agent_state.lock().unwrap().received_prompts.is_empty());
 
-                // One-shot `/direct <text>` strips the prefix and forwards directly.
+                // One-shot `/direct <text>` strips the prefix and forwards directly untouched.
                 let resp = cx
                     .send_request(PromptRequest::new(
                         sid.clone(),
@@ -453,7 +509,7 @@ async fn client_without_notices_uses_thought_chunk_and_handles_local_slash_comma
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
                 assert_eq!(
                     agent_state.lock().unwrap().received_prompts,
-                    vec!["fix borrow error"]
+                    vec![("sess-1".to_string(), "fix borrow error".to_string())]
                 );
 
                 // Regular prompt in Coach mode falls back to AgentThoughtChunk (zero Notices).
@@ -496,6 +552,7 @@ async fn client_without_notices_uses_thought_chunk_and_handles_local_slash_comma
 async fn direct_mode_still_tracks_breadcrumbs_and_cancel_stashes_aborted_turn() {
     let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig {
         default_mode: ProxyMode::Direct,
+        backend_override: Some(Arc::new(MockBackend::heuristic())),
         ..Default::default()
     })
     .await;
@@ -516,7 +573,6 @@ async fn direct_mode_still_tracks_breadcrumbs_and_cancel_stashes_aborted_turn() 
                     .await?
                     .session_id;
 
-                // Enable tool-call emissions while in Direct mode.
                 agent_state.lock().unwrap().emit_tool_locations = true;
                 cx.send_request(PromptRequest::new(
                     sid.clone(),
@@ -525,7 +581,6 @@ async fn direct_mode_still_tracks_breadcrumbs_and_cancel_stashes_aborted_turn() 
                 .block_task()
                 .await?;
 
-                // Passive 3-item reverse breadcrumbs must be populated even in Direct mode.
                 let snap = inspector.session(&sid).unwrap();
                 assert_eq!(snap.mode, ProxyMode::Direct);
                 assert_eq!(
@@ -593,12 +648,11 @@ async fn slash_undo_over_acp_restores_real_shadow_checkpoint_with_zero_worker_to
     let file = tmp.path().join("hero.rs");
     std::fs::write(&file, "const JUMP_MS: u32 = 120;\n").unwrap();
 
-    // Capture a pre-turn shadow checkpoint in this plain (non-git) workspace.
     let mgr = vibebridge_core::checkpoint::CheckpointManager::init(tmp.path()).unwrap();
     mgr.create_snapshot("before floaty jump tweak").unwrap();
     std::fs::write(&file, "const JUMP_MS: u32 = 9999; // garbanzo\n").unwrap();
 
-    let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig::default()).await;
+    let (harness, client_stream) = spawn_chain(heuristic_config()).await;
     let agent_state = Arc::clone(&harness.agent_state);
     let cwd = tmp.path().to_path_buf();
 
@@ -624,10 +678,7 @@ async fn slash_undo_over_acp_restores_real_shadow_checkpoint_with_zero_worker_to
                     .block_task()
                     .await?;
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
-                assert!(
-                    agent_state.lock().unwrap().received_prompts.is_empty(),
-                    "worker must receive zero tokens on /undo"
-                );
+                assert!(agent_state.lock().unwrap().received_prompts.is_empty());
                 Ok(())
             })
             .await
@@ -640,5 +691,315 @@ async fn slash_undo_over_acp_restores_real_shadow_checkpoint_with_zero_worker_to
         std::fs::read_to_string(&file).unwrap(),
         "const JUMP_MS: u32 = 120;\n"
     );
+    harness.conductor_task.abort();
+}
+
+#[tokio::test]
+async fn lane1a_acp_side_session_transpiles_without_leaking_notifications_and_populates_peek() {
+    // Explicit `AcpSideSession` (Lane 1a zero-API-key default inside proxy!) with no override.
+    let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig::default()).await;
+    let updates = Arc::clone(&harness.updates);
+    let inspector = harness.inspector.clone();
+    let agent_state = Arc::clone(&harness.agent_state);
+
+    let decision_json = serde_json::to_string(&TranspileDecision::Dispatch {
+        live_mirror:
+            "Translating \"wet noodle hits\" → 65ms impact freeze (devs call this **hitstop**)."
+                .into(),
+        take_safety_checkpoint: true,
+        rollback_previous_turn: false,
+        work_order: CleanWorkOrder {
+            objective: "Add 65ms hitstop freeze and trauma shake on sword impact.".into(),
+            target_files_or_modules: vec!["src/combat.rs".into()],
+            technical_spec: vec!["Pause attacker/target animation timers for 65ms on hit.".into()],
+            guardrails_and_constants: vec!["Expose HITSTOP_MS = 65 at top of module.".into()],
+            verification_criteria: vec!["Impact visibly freezes for 65ms.".into()],
+            terse_execution_only: false,
+        },
+        surfaced_vocab_term: Some("hitstop".into()),
+        learned_slang: None,
+    })
+    .unwrap();
+    agent_state.lock().unwrap().side_session_reply_json = Some(decision_json);
+
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        Client
+            .v1()
+            .name("lane1a-client")
+            .on_receive_notification(
+                {
+                    let updates = Arc::clone(&updates);
+                    async move |notif: SessionNotification, _cx| {
+                        updates.lock().unwrap().push(notif.update);
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_stream, async move |cx| {
+                let caps = ClientCapabilities::new()
+                    .session(ClientSessionCapabilities::new().notices(NoticeCapabilities::new()));
+                cx.send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps),
+                )
+                .block_task()
+                .await?;
+
+                let sid = cx
+                    .send_request(NewSessionRequest::new(PathBuf::from("/workspace/game")))
+                    .block_task()
+                    .await?
+                    .session_id;
+
+                let resp = cx
+                    .send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new(
+                            "hits feel like wet noodles",
+                        ))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+                // Side session was created and reused cleanly (`sess-2`), and last_work_order cached!
+                let snap = inspector.session(&sid).unwrap();
+                assert_eq!(
+                    snap.side_session_id.as_ref().map(|s| s.0.as_ref()),
+                    Some("sess-2")
+                );
+                assert!(snap.has_last_work_order);
+
+                // Verify main worker `sess-1` received ONLY the transpiled Markdown CleanWorkOrder!
+                let prompts = agent_state.lock().unwrap().received_prompts.clone();
+                let main_prompts: Vec<&str> = prompts
+                    .iter()
+                    .filter(|(s, _)| s == "sess-1")
+                    .map(|(_, p)| p.as_str())
+                    .collect();
+                assert_eq!(main_prompts.len(), 1);
+                assert!(main_prompts[0].contains("## Objective\nAdd 65ms hitstop freeze"));
+                assert!(!main_prompts[0].contains("wet noodles"));
+
+                // Verify ZERO side-session thoughts or raw JSON leaked to the Client!
+                let captured = updates.lock().unwrap().clone();
+                for upd in &captured {
+                    let serialized = serde_json::to_string(upd).unwrap();
+                    assert!(
+                        !serialized.contains("SECRET_SIDE_SESSION_THOUGHT_MUST_NOT_LEAK"),
+                        "side-session notification leaked to Client: {serialized}"
+                    );
+                }
+                assert!(captured.iter().any(|u| match u {
+                    SessionUpdate::Notice(n) => n.title.contains("hitstop"),
+                    _ => false,
+                }));
+
+                // `/peek` returns the cached CleanWorkOrder locally with zero worker prompts!
+                let peek_resp = cx
+                    .send_request(PromptRequest::new(
+                        sid,
+                        vec![ContentBlock::Text(TextContent::new("/peek"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(peek_resp.stop_reason, StopReason::EndTurn);
+                let main_count_after_peek = agent_state
+                    .lock()
+                    .unwrap()
+                    .received_prompts
+                    .iter()
+                    .filter(|(s, _)| s == "sess-1")
+                    .count();
+                assert_eq!(main_count_after_peek, 1);
+                Ok(())
+            })
+            .await
+            .expect("client connection succeeded");
+    })
+    .await
+    .expect("test timed out");
+
+    harness.conductor_task.abort();
+}
+
+#[tokio::test]
+async fn clarify_auto_checkpoint_and_rollback_only_work_end_to_end() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let hero_file = tmp.path().join("hero.rs");
+    std::fs::write(&hero_file, "const DASH_SPEED: f32 = 10.0;\n").unwrap();
+
+    let scripted = MockBackend::scripted([
+        TranspileDecision::Clarify {
+            kid_friendly_question: "Do you want a quick ground dash or a mid-air teleport?".into(),
+            draft_intent_notes: "User asked for 'snappy dash'; need ground vs air clarification."
+                .into(),
+        },
+        TranspileDecision::Dispatch {
+            live_mirror: "Translating \"ground dash\" → burst ease-out dash with i-frames.".into(),
+            // Even when frontline says false, boomer-proof Coach mode snapshots automatically!
+            take_safety_checkpoint: false,
+            rollback_previous_turn: false,
+            work_order: CleanWorkOrder {
+                objective: "Implement ground dash.".into(),
+                target_files_or_modules: vec!["hero.rs".into()],
+                technical_spec: vec!["Add burst ease-out velocity curve.".into()],
+                guardrails_and_constants: vec![],
+                verification_criteria: vec!["Dash feels snappy.".into()],
+                terse_execution_only: false,
+            },
+            surfaced_vocab_term: Some("i-frames".into()),
+            learned_slang: None,
+        },
+        TranspileDecision::RollbackOnly {
+            user_confirmation_notice: "Garbanzo detected — rewinding your last turn!".into(),
+        },
+    ]);
+
+    let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig {
+        default_mode: ProxyMode::Coach,
+        backend_override: Some(Arc::new(scripted)),
+        ..Default::default()
+    })
+    .await;
+    let inspector = harness.inspector.clone();
+    let agent_state = Arc::clone(&harness.agent_state);
+    // When worker runs Turn 2, simulate it writing garbanzo code into hero.rs!
+    agent_state.lock().unwrap().corrupt_file_on_prompt = Some((
+        hero_file.clone(),
+        "const DASH_SPEED: f32 = 0.01; // garbanzo\n".into(),
+    ));
+
+    let cwd = tmp.path().to_path_buf();
+    let hero_file_check = hero_file.clone();
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        Client
+            .v1()
+            .name("boomer-proof-client")
+            .connect_with(client_stream, async move |cx| {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let sid = cx
+                    .send_request(NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?
+                    .session_id;
+
+                // Turn 1: Clarify -> zero worker prompts, scratchpad stores draft notes!
+                cx.send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Text(TextContent::new(
+                        "give me a snappy dash",
+                    ))],
+                ))
+                .block_task()
+                .await?;
+                assert!(agent_state.lock().unwrap().received_prompts.is_empty());
+                assert_eq!(inspector.session(&sid).unwrap().clarify_scratchpad_len, 1);
+
+                // Turn 2: Dispatch -> boomer-proof Coach mode auto-snapshots hero.rs BEFORE worker corrupts it!
+                cx.send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Text(TextContent::new("ground dash please"))],
+                ))
+                .block_task()
+                .await?;
+                assert_eq!(agent_state.lock().unwrap().received_prompts.len(), 1);
+                assert_eq!(inspector.session(&sid).unwrap().clarify_scratchpad_len, 0);
+                assert!(
+                    std::fs::read_to_string(&hero_file_check)
+                        .unwrap()
+                        .contains("garbanzo")
+                );
+
+                // Turn 3: RollbackOnly -> restores hero.rs locally with ZERO worker tokens!
+                cx.send_request(PromptRequest::new(
+                    sid,
+                    vec![ContentBlock::Text(TextContent::new("garbanzo, undo!"))],
+                ))
+                .block_task()
+                .await?;
+                assert_eq!(agent_state.lock().unwrap().received_prompts.len(), 1);
+                Ok(())
+            })
+            .await
+            .expect("client connection succeeded");
+    })
+    .await
+    .expect("test timed out");
+
+    assert_eq!(
+        std::fs::read_to_string(&hero_file).unwrap(),
+        "const DASH_SPEED: f32 = 10.0;\n"
+    );
+    harness.conductor_task.abort();
+}
+
+#[tokio::test]
+async fn degraded_side_session_forwards_original_prompt_honestly() {
+    let (harness, client_stream) = spawn_chain(VibeBridgeProxyConfig::default()).await;
+    let updates = Arc::clone(&harness.updates);
+    let agent_state = Arc::clone(&harness.agent_state);
+    agent_state.lock().unwrap().reject_second_session = true;
+
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        Client
+            .v1()
+            .name("degraded-client")
+            .on_receive_notification(
+                {
+                    let updates = Arc::clone(&updates);
+                    async move |notif: SessionNotification, _cx| {
+                        updates.lock().unwrap().push(notif.update);
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_stream, async move |cx| {
+                let caps = ClientCapabilities::new()
+                    .session(ClientSessionCapabilities::new().notices(NoticeCapabilities::new()));
+                cx.send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps),
+                )
+                .block_task()
+                .await?;
+                let sid = cx
+                    .send_request(NewSessionRequest::new(PathBuf::from("/workspace/proj")))
+                    .block_task()
+                    .await?
+                    .session_id;
+
+                let resp = cx
+                    .send_request(PromptRequest::new(
+                        sid,
+                        vec![ContentBlock::Text(TextContent::new(
+                            "keep going even if side-session fails",
+                        ))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+                // Original raw prompt still reached the main worker cleanly!
+                let prompts = agent_state.lock().unwrap().received_prompts.clone();
+                assert_eq!(prompts.len(), 1);
+                assert_eq!(prompts[0].1, "keep going even if side-session fails");
+
+                // And the user received an honest degraded notice!
+                let captured = updates.lock().unwrap().clone();
+                assert!(captured.iter().any(|u| match u {
+                    SessionUpdate::Notice(n) => n.title.contains("degraded"),
+                    _ => false,
+                }));
+                Ok(())
+            })
+            .await
+            .expect("client connection succeeded");
+    })
+    .await
+    .expect("test timed out");
+
     harness.conductor_task.abort();
 }

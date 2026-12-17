@@ -1,34 +1,61 @@
-//! Transparent ACP v1 proxy (`Proxy.v1()`) and embedded conductor (`wrap`) runner.
+//! Transparent ACP v1 proxy (`Proxy.v1()`), Lane 1a ACP side-session transpiler,
+//! boomer-proof pre-dispatch checkpointing, and embedded conductor (`wrap`) runner.
 
 use agent_client_protocol::v1::schema::{
     AvailableCommand, AvailableCommandsUpdate, CancelNotification, ConfigOptionUpdate,
     ContentBlock, ContentChunk, InitializeProxyRequest, InitializeResponse, LoadSessionRequest,
     NewSessionRequest, Notice, NoticeSeverity, PromptRequest, PromptResponse, ResumeSessionRequest,
-    SessionConfigId, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, TextContent,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, TextContent,
 };
 use agent_client_protocol::{AcpAgent, Agent, Client, Conductor, ConnectTo, Proxy, Stdio};
 use agent_client_protocol_conductor::{ConductorImpl, ProxiesAndAgent};
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use vibebridge_core::checkpoint::CheckpointManager;
-use vibebridge_core::config::{CheckpointPolicy, ProxyMode};
+use vibebridge_core::config::{CheckpointPolicy, ProxyMode, TranspilerConfig};
+use vibebridge_core::packs::{
+    DomainPack, MergedPack, load_builtin_packs, load_repo_pack, resolve_packs,
+};
+use vibebridge_core::radar::scan_workspace;
 use vibebridge_core::session::{
     SessionCoreState, SlashCommandAction, TurnSnapshot, VIBEBRIDGE_MODE_CONFIG_ID,
     parse_slash_command,
 };
-use vibebridge_core::transpiler::render_worker_markdown;
+use vibebridge_core::transpiler::{
+    ActiveVocabItem, TranspileDecision, TranspileInput, TranspilerBackend, build_external_backend,
+    build_harness_prompt, parse_decision_json, render_worker_markdown,
+};
 
 /// Configuration passed into `VibeBridgeProxy` from the CLI or tests.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VibeBridgeProxyConfig {
     pub default_mode: ProxyMode,
     pub checkpoint_override: Option<CheckpointPolicy>,
     pub extra_packs: Vec<String>,
+    pub transpiler: TranspilerConfig,
+    /// Optional injected backend (used by tests to drive scripted or heuristic `MockBackend`).
+    pub backend_override: Option<Arc<dyn TranspilerBackend>>,
+}
+
+impl std::fmt::Debug for VibeBridgeProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VibeBridgeProxyConfig")
+            .field("default_mode", &self.default_mode)
+            .field("checkpoint_override", &self.checkpoint_override)
+            .field("extra_packs", &self.extra_packs)
+            .field("transpiler", &self.transpiler)
+            .field(
+                "backend_override",
+                &self.backend_override.as_ref().map(|b| b.name()),
+            )
+            .finish()
+    }
 }
 
 impl Default for VibeBridgeProxyConfig {
@@ -37,6 +64,8 @@ impl Default for VibeBridgeProxyConfig {
             default_mode: ProxyMode::Coach,
             checkpoint_override: None,
             extra_packs: Vec::new(),
+            transpiler: TranspilerConfig::default(),
+            backend_override: None,
         }
     }
 }
@@ -48,6 +77,9 @@ pub struct SessionInspection {
     pub recent_files: Vec<String>,
     pub aborted_turn: Option<TurnSnapshot>,
     pub in_flight_turn: Option<TurnSnapshot>,
+    pub has_last_work_order: bool,
+    pub clarify_scratchpad_len: usize,
+    pub side_session_id: Option<SessionId>,
 }
 
 #[derive(Debug)]
@@ -55,12 +87,16 @@ struct SessionEntry {
     core: SessionCoreState,
     worker_config_options: Vec<SessionConfigOption>,
     worker_commands: Vec<AvailableCommand>,
+    side_session_id: Option<SessionId>,
 }
 
 #[derive(Debug, Default)]
 struct ProxyRuntime {
     supports_notices: bool,
     sessions: HashMap<SessionId, SessionEntry>,
+    /// Buffers `AgentMessageChunk` text for hidden Lane 1a ACP side-sessions so ZERO
+    /// side-session notifications ever leak to the user's editor UI.
+    side_session_buffers: HashMap<SessionId, String>,
 }
 
 /// Shared handle allowing tests or observers to inspect proxy runtime state without breaking encapsulation.
@@ -95,15 +131,19 @@ impl ProxyInspector {
                 .collect(),
             aborted_turn: entry.core.aborted_turn.clone(),
             in_flight_turn: entry.core.in_flight_turn.clone(),
+            has_last_work_order: entry.core.last_work_order.is_some(),
+            clarify_scratchpad_len: entry.core.clarify_scratchpad.len(),
+            side_session_id: entry.side_session_id.clone(),
         })
     }
 }
 
 /// Transparent VibeBridge ACP v1 proxy component usable both standalone (`vibebridge proxy`)
 /// and embedded in-process inside `ConductorImpl` (`vibebridge wrap -- <agent-cmd>`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VibeBridgeProxy {
     config: Arc<VibeBridgeProxyConfig>,
+    builtins: Arc<BTreeMap<String, DomainPack>>,
     runtime: Arc<Mutex<ProxyRuntime>>,
 }
 
@@ -111,8 +151,13 @@ impl VibeBridgeProxy {
     /// Creates a new proxy component with the given configuration.
     #[must_use]
     pub fn new(config: VibeBridgeProxyConfig) -> Self {
+        let builtins = load_builtin_packs().unwrap_or_else(|err| {
+            tracing::error!(%err, "failed to load built-in VibeBridge packs");
+            BTreeMap::new()
+        });
         Self {
             config: Arc::new(config),
+            builtins: Arc::new(builtins),
             runtime: Arc::new(Mutex::new(ProxyRuntime::default())),
         }
     }
@@ -132,6 +177,7 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
         client: impl ConnectTo<Proxy>,
     ) -> Result<(), agent_client_protocol::Error> {
         let config = self.config;
+        let builtins = self.builtins;
         let runtime = self.runtime;
 
         let rt_init = Arc::clone(&runtime);
@@ -145,6 +191,7 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
         let cfg_set_cfg = Arc::clone(&config);
         let rt_prompt = Arc::clone(&runtime);
         let cfg_prompt = Arc::clone(&config);
+        let builtins_prompt = Arc::clone(&builtins);
         let rt_cancel = Arc::clone(&runtime);
         let rt_agent_notif = Arc::clone(&runtime);
         let cfg_agent_notif = Arc::clone(&config);
@@ -344,7 +391,8 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
                 },
                 agent_client_protocol::on_receive_request!(),
             )
-            // 4. `session/prompt`: slash commands, `/direct` bypass, Live Mirror, and turn tracking.
+            // 4. `session/prompt`: slash commands, `/direct` bypass, 3-lane transpiler, Live Mirror,
+            //    boomer-proof pre-dispatch checkpoints, Clarify, and RollbackOnly.
             .on_receive_request_from(
                 Client,
                 async move |mut req: PromptRequest, responder, cx| {
@@ -420,21 +468,7 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
                                 entry.core.aborted_turn = None;
                                 entry.core.cwd.clone()
                             };
-                            let msg = match CheckpointManager::init(&cwd)
-                                .and_then(|mgr| mgr.restore_latest())
-                            {
-                                Ok(Some(meta)) => format!(
-                                    "🪞 Restored shadow checkpoint `{}` (\"{}\"). Real git HEAD and staged hunks were untouched.",
-                                    meta.id, meta.reason
-                                ),
-                                Ok(None) => {
-                                    "🪞 No VibeBridge shadow checkpoints available to restore in this workspace."
-                                        .to_string()
-                                }
-                                Err(err) => {
-                                    format!("🪞 Shadow checkpoint rollback failed: {err}")
-                                }
-                            };
+                            let msg = restore_checkpoint_message(&cwd, None);
                             emit_agent_message(&cx, req.session_id, msg)?;
                             return responder.respond(PromptResponse::new(StopReason::EndTurn));
                         }
@@ -465,23 +499,11 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
                         SlashCommandAction::NotACommand => {}
                     }
 
-                    let (mode, should_send_pipe_notice, supports_notices) = {
+                    let mode = {
                         let mut rt = rt_prompt.lock().expect("proxy runtime lock poisoned");
-                        let supports_notices = rt.supports_notices;
-                        let entry =
-                            ensure_session_entry(&mut rt.sessions, &req.session_id, &cfg_prompt);
-                        let mode = entry.core.mode;
-                        if mode == ProxyMode::Direct {
-                            (mode, false, supports_notices)
-                        } else {
-                            entry.core.begin_turn(
-                                raw_text.clone(),
-                                format!("transparent S1 pipe ({mode} mode)"),
-                            );
-                            let send_notice = !entry.core.pipe_notice_sent;
-                            entry.core.pipe_notice_sent = true;
-                            (mode, send_notice, supports_notices)
-                        }
+                        ensure_session_entry(&mut rt.sessions, &req.session_id, &cfg_prompt)
+                            .core
+                            .mode
                     };
 
                     if mode == ProxyMode::Direct {
@@ -491,34 +513,24 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
                             .forward_response_to(responder);
                     }
 
-                    if should_send_pipe_notice {
-                        emit_live_mirror(
-                            &cx,
-                            req.session_id.clone(),
-                            supports_notices,
-                            format!(
-                                "VibeBridge {mode} pipe active — forwarding cleanly to worker (transpiler activates in S3)."
-                            ),
-                        )?;
-                    }
-
-                    let session_id = req.session_id.clone();
-                    let rt_done = Arc::clone(&rt_prompt);
-                    cx.prepare_request_to(Agent, req)
-                        .forwarded_from(&responder)
-                        .on_receiving_result(async move |result| {
-                            {
-                                let mut guard =
-                                    rt_done.lock().expect("proxy runtime lock poisoned");
-                                if let Some(entry) = guard.sessions.get_mut(&session_id) {
-                                    entry.core.finish_turn();
-                                }
-                            }
-                            match result {
-                                Ok(resp) => responder.respond(resp),
-                                Err(err) => responder.respond_with_error(err),
-                            }
-                        })
+                    // Spawn async transpilation + dispatch outside the dispatch loop so ACP traffic
+                    // (including Lane 1a side-session responses/notifications) never deadlocks!
+                    let rt_task = Arc::clone(&rt_prompt);
+                    let cfg_task = Arc::clone(&cfg_prompt);
+                    let builtins_task = Arc::clone(&builtins_prompt);
+                    let cx_task = cx.clone();
+                    cx.spawn(async move {
+                        handle_transpiled_prompt(
+                            req,
+                            raw_text,
+                            responder,
+                            cx_task,
+                            rt_task,
+                            cfg_task,
+                            builtins_task,
+                        )
+                        .await
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -542,12 +554,23 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
-            // 6. `session/update` from `Agent`: preserve synthetic options/commands and harvest passive breadcrumbs.
+            // 6. `session/update` from `Agent`: intercept hidden side-sessions (zero UI leak!),
+            //    preserve synthetic options/commands, and harvest passive breadcrumbs.
             .on_receive_notification_from(
                 Agent,
                 async move |mut notif: SessionNotification, cx| {
                     {
                         let mut rt = rt_agent_notif.lock().expect("proxy runtime lock poisoned");
+                        if let Some(buf) = rt.side_session_buffers.get_mut(&notif.session_id) {
+                            if let SessionUpdate::AgentMessageChunk(ref chunk) = notif.update
+                                && let ContentBlock::Text(ref t) = chunk.content
+                            {
+                                buf.push_str(&t.text);
+                            }
+                            // Swallow ALL notifications belonging to hidden transpiler side-sessions.
+                            return Ok(());
+                        }
+
                         let entry = ensure_session_entry(
                             &mut rt.sessions,
                             &notif.session_id,
@@ -592,6 +615,391 @@ impl ConnectTo<Conductor> for VibeBridgeProxy {
     }
 }
 
+/// Runs inside `cx.spawn` outside the ACP dispatch loop: executes 3-lane frontline transpilation,
+/// applies Clarify / RollbackOnly / Dispatch + boomer-proof checkpoints, and relays to `Agent`.
+async fn handle_transpiled_prompt(
+    mut req: PromptRequest,
+    raw_text: String,
+    responder: agent_client_protocol::v1::Responder<PromptResponse>,
+    cx: agent_client_protocol::v1::ConnectionTo<Conductor>,
+    runtime: Arc<Mutex<ProxyRuntime>>,
+    config: Arc<VibeBridgeProxyConfig>,
+    builtins: Arc<BTreeMap<String, DomainPack>>,
+) -> Result<(), agent_client_protocol::Error> {
+    let session_id = req.session_id.clone();
+
+    let (
+        cwd,
+        mode,
+        checkpoint_policy,
+        recent_files,
+        clarify_scratchpad,
+        aborted_turn,
+        supports_notices,
+    ) = {
+        let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+        let supports_notices = rt.supports_notices;
+        let entry = ensure_session_entry(&mut rt.sessions, &session_id, &config);
+        (
+            entry.core.cwd.clone(),
+            entry.core.mode,
+            entry.core.effective_checkpoint_policy(),
+            entry
+                .core
+                .recent_files
+                .items()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            entry.core.clarify_scratchpad.clone(),
+            entry.core.aborted_turn.clone(),
+            supports_notices,
+        )
+    };
+
+    let (radar_xml, merged_pack) = build_workspace_context(&cwd, &builtins, &config.extra_packs);
+    let active_vocab: Vec<ActiveVocabItem> = merged_pack
+        .vocab_curriculum
+        .iter()
+        .cloned()
+        .map(|entry| ActiveVocabItem {
+            entry,
+            stage: "unseen".to_string(),
+        })
+        .collect();
+
+    let input = TranspileInput {
+        mode,
+        user_prompt: raw_text.clone(),
+        repo_radar_xml: radar_xml,
+        merged_pack,
+        active_vocab,
+        adopted_vocab: Vec::new(),
+        recent_files,
+        clarify_scratchpad,
+        aborted_turn,
+    };
+
+    let decision_result =
+        run_frontline_decision(&input, &session_id, &cwd, &cx, &runtime, &config).await;
+
+    let decision = match decision_result {
+        Ok(d) => d,
+        Err(err) => {
+            tracing::warn!(%err, "frontline transpiler degraded; forwarding raw prompt cleanly");
+            let _ = emit_live_mirror(
+                &cx,
+                session_id.clone(),
+                supports_notices,
+                format!(
+                    "Frontline transpiler degraded ({err}) — forwarding your prompt untouched."
+                ),
+            );
+            return forward_to_worker_and_finish(
+                req,
+                raw_text,
+                "degraded pass-through".to_string(),
+                responder,
+                cx,
+                runtime,
+            )
+            .await;
+        }
+    };
+
+    match decision {
+        TranspileDecision::Clarify {
+            kid_friendly_question,
+            draft_intent_notes,
+        } => {
+            {
+                let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+                if let Some(entry) = rt.sessions.get_mut(&session_id) {
+                    entry.core.clarify_scratchpad.push(draft_intent_notes);
+                }
+            }
+            emit_agent_message(&cx, session_id, format!("🪞 {kid_friendly_question}"))?;
+            responder.respond(PromptResponse::new(StopReason::EndTurn))
+        }
+        TranspileDecision::RollbackOnly {
+            user_confirmation_notice,
+        } => {
+            {
+                let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+                if let Some(entry) = rt.sessions.get_mut(&session_id) {
+                    entry.core.aborted_turn = None;
+                    entry.core.clarify_scratchpad.clear();
+                }
+            }
+            let msg = restore_checkpoint_message(&cwd, Some(&user_confirmation_notice));
+            emit_agent_message(&cx, session_id, msg)?;
+            responder.respond(PromptResponse::new(StopReason::EndTurn))
+        }
+        TranspileDecision::Dispatch {
+            live_mirror,
+            take_safety_checkpoint,
+            rollback_previous_turn,
+            work_order,
+            ..
+        } => {
+            if rollback_previous_turn {
+                match CheckpointManager::init(&cwd).and_then(|m| m.restore_latest()) {
+                    Ok(Some(meta)) => {
+                        tracing::info!(id = %meta.id, "rewound previous turn before dispatching replacement");
+                    }
+                    Ok(None) => {
+                        tracing::info!(
+                            "rollback_previous_turn requested, but no prior checkpoint existed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "pre-dispatch rollback failed");
+                    }
+                }
+            }
+
+            if checkpoint_policy.should_snapshot(take_safety_checkpoint) {
+                match CheckpointManager::init(&cwd).and_then(|m| m.create_snapshot(&live_mirror)) {
+                    Ok(meta) => {
+                        tracing::info!(id = %meta.id, "captured pre-dispatch shadow checkpoint");
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, cwd = %cwd.display(), "skipped pre-dispatch shadow checkpoint");
+                    }
+                }
+            }
+
+            emit_live_mirror(
+                &cx,
+                session_id.clone(),
+                supports_notices,
+                live_mirror.clone(),
+            )?;
+
+            {
+                let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+                if let Some(entry) = rt.sessions.get_mut(&session_id) {
+                    entry.core.last_work_order = Some(work_order.clone());
+                    entry.core.clarify_scratchpad.clear();
+                    entry.core.aborted_turn = None;
+                }
+            }
+
+            let worker_md = render_worker_markdown(&work_order);
+            replace_prompt_text(&mut req.prompt, worker_md);
+            forward_to_worker_and_finish(req, raw_text, live_mirror, responder, cx, runtime).await
+        }
+    }
+}
+
+async fn forward_to_worker_and_finish(
+    req: PromptRequest,
+    raw_text: String,
+    mirror_summary: String,
+    responder: agent_client_protocol::v1::Responder<PromptResponse>,
+    cx: agent_client_protocol::v1::ConnectionTo<Conductor>,
+    runtime: Arc<Mutex<ProxyRuntime>>,
+) -> Result<(), agent_client_protocol::Error> {
+    let session_id = req.session_id.clone();
+    {
+        let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+        if let Some(entry) = rt.sessions.get_mut(&session_id) {
+            entry.core.begin_turn(raw_text, mirror_summary);
+        }
+    }
+
+    let result = cx
+        .prepare_request_to(Agent, req)
+        .forwarded_from(&responder)
+        .block_task()
+        .await;
+
+    {
+        let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+        if let Some(entry) = rt.sessions.get_mut(&session_id) {
+            entry.core.finish_turn();
+        }
+    }
+
+    match result {
+        Ok(resp) => responder.respond(resp),
+        Err(err) => responder.respond_with_error(err),
+    }
+}
+
+async fn run_frontline_decision(
+    input: &TranspileInput,
+    main_session_id: &SessionId,
+    cwd: &Path,
+    cx: &agent_client_protocol::v1::ConnectionTo<Conductor>,
+    runtime: &Arc<Mutex<ProxyRuntime>>,
+    config: &VibeBridgeProxyConfig,
+) -> Result<TranspileDecision> {
+    if let Some(ref override_backend) = config.backend_override {
+        return override_backend.transpile(input).await;
+    }
+
+    if let Some(external) = build_external_backend(&config.transpiler, true)? {
+        return external.transpile(input).await;
+    }
+
+    // Lane 1a: Zero-API-key hidden ACP side-session on the connected downstream harness!
+    run_acp_side_session_transpile(input, main_session_id, cwd, cx, runtime).await
+}
+
+async fn run_acp_side_session_transpile(
+    input: &TranspileInput,
+    main_session_id: &SessionId,
+    cwd: &Path,
+    cx: &agent_client_protocol::v1::ConnectionTo<Conductor>,
+    runtime: &Arc<Mutex<ProxyRuntime>>,
+) -> Result<TranspileDecision> {
+    let existing_side = {
+        let rt = runtime.lock().expect("proxy runtime lock poisoned");
+        rt.sessions
+            .get(main_session_id)
+            .and_then(|e| e.side_session_id.clone())
+    };
+
+    let side_sid = match existing_side {
+        Some(sid) => sid,
+        None => {
+            let new_resp = cx
+                .send_request_to(Agent, NewSessionRequest::new(cwd.to_path_buf()))
+                .block_task()
+                .await
+                .map_err(|err| anyhow::anyhow!("side-session `session/new` failed: {err}"))?;
+            let sid = new_resp.session_id.clone();
+            {
+                let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+                rt.side_session_buffers.insert(sid.clone(), String::new());
+                if let Some(entry) = rt.sessions.get_mut(main_session_id) {
+                    entry.side_session_id = Some(sid.clone());
+                }
+            }
+            // If the harness exposes a `thought_level` selector with `low`/`none`, prefer low latency.
+            if let Some(low_val) = find_fast_thought_level(new_resp.config_options.as_deref()) {
+                let _ = cx
+                    .send_request_to(
+                        Agent,
+                        SetSessionConfigOptionRequest::new(
+                            sid.clone(),
+                            SessionConfigId::new("thought_level"),
+                            low_val.as_str(),
+                        ),
+                    )
+                    .block_task()
+                    .await;
+            }
+            sid
+        }
+    };
+
+    {
+        let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+        rt.side_session_buffers
+            .entry(side_sid.clone())
+            .and_modify(String::clear)
+            .or_default();
+    }
+
+    let prompt_text = build_harness_prompt(input);
+    cx.send_request_to(
+        Agent,
+        PromptRequest::new(
+            side_sid.clone(),
+            vec![ContentBlock::Text(TextContent::new(prompt_text))],
+        ),
+    )
+    .block_task()
+    .await
+    .map_err(|err| anyhow::anyhow!("side-session `session/prompt` failed: {err}"))?;
+
+    let captured = {
+        let mut rt = runtime.lock().expect("proxy runtime lock poisoned");
+        rt.side_session_buffers
+            .get_mut(&side_sid)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    };
+
+    parse_decision_json(&captured)
+}
+
+fn find_fast_thought_level(options: Option<&[SessionConfigOption]>) -> Option<String> {
+    let opts = options?;
+    let opt = opts.iter().find(|o| o.id.0.as_ref() == "thought_level")?;
+    let SessionConfigKind::Select(select) = &opt.kind else {
+        return None;
+    };
+    let choices: Vec<&str> = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(items) => {
+            items.iter().map(|i| i.value.0.as_ref()).collect()
+        }
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|g| g.options.iter().map(|i| i.value.0.as_ref()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for preferred in ["low", "minimal", "none"] {
+        if choices.contains(&preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    None
+}
+
+fn build_workspace_context(
+    cwd: &Path,
+    builtins: &BTreeMap<String, DomainPack>,
+    extra_packs: &[String],
+) -> (String, MergedPack) {
+    let (radar_xml, mut requested) = match scan_workspace(cwd) {
+        Ok(radar) => (radar.render_xml(), radar.suggested_packs),
+        Err(_) => (
+            format!("<repo_radar>\nworkspace: {}\n</repo_radar>", cwd.display()),
+            vec!["tools-backend".to_string()],
+        ),
+    };
+    for pack in extra_packs {
+        if !requested.contains(pack) {
+            requested.push(pack.clone());
+        }
+    }
+
+    let repo_pack = load_repo_pack(cwd).ok().flatten();
+    let merged = resolve_packs(builtins, &requested, repo_pack.as_ref(), &BTreeMap::new())
+        .unwrap_or_else(|err| {
+            tracing::warn!(%err, "failed to resolve packs; falling back to defaults");
+            MergedPack {
+                active_pack_names: Vec::new(),
+                behavior: Default::default(),
+                stack_summary: None,
+                guardrail_rules: Vec::new(),
+                lingo: BTreeMap::new(),
+                vocab_curriculum: Vec::new(),
+            }
+        });
+    (radar_xml, merged)
+}
+
+fn restore_checkpoint_message(cwd: &Path, prefix: Option<&str>) -> String {
+    let lead = prefix
+        .map(|p| format!("🪞 {p} — "))
+        .unwrap_or_else(|| "🪞 ".to_string());
+    match CheckpointManager::init(cwd).and_then(|mgr| mgr.restore_latest()) {
+        Ok(Some(meta)) => format!(
+            "{lead}Restored shadow checkpoint `{}` (\"{}\"). Real git HEAD and staged hunks were untouched.",
+            meta.id, meta.reason
+        ),
+        Ok(None) => format!(
+            "{lead}No VibeBridge shadow checkpoints available to restore in this workspace."
+        ),
+        Err(err) => format!("{lead}Shadow checkpoint rollback failed: {err}"),
+    }
+}
+
 /// Runs `vibebridge wrap -- <agent-cmd> [args...]` with an embedded in-process ACP conductor.
 pub async fn run_wrap(config: VibeBridgeProxyConfig, agent_cmd: Vec<String>) -> Result<()> {
     let worker = AcpAgent::from_args(agent_cmd)
@@ -632,6 +1040,7 @@ fn ensure_session_entry<'a>(
             ),
             worker_config_options: Vec::new(),
             worker_commands: Vec::new(),
+            side_session_id: None,
         })
 }
 
@@ -657,6 +1066,7 @@ fn register_session_options(
             ),
             worker_config_options: Vec::new(),
             worker_commands: Vec::new(),
+            side_session_id: None,
         });
     entry.core.cwd = cwd;
     entry.worker_config_options = worker_opts;

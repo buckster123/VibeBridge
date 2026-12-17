@@ -1,4 +1,4 @@
-//! Runtime mode, checkpoint policy, and configuration types for VibeBridge.
+//! Runtime mode, checkpoint policy, and 3-lane frontline provider configuration for VibeBridge.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -127,6 +127,175 @@ impl FromStr for CheckpointPolicy {
     }
 }
 
+/// Frontline transpiler backend lane (`D4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    /// Lane 1a: zero-API-key hidden ACP side-session on the connected downstream harness.
+    AcpSideSession,
+    /// Lane 1b: zero-API-key official harness CLI runtime (`agy --output-format json --json-schema -p`).
+    HarnessCli,
+    /// Lane 2 (local compute: ApexRouter/Ollama/vLLM) or Lane 3 (OpenAI-compatible cloud).
+    OpenAiCompat,
+    /// Lane 3: Google Gemini REST API (`x-goog-api-key` header + JSON response mode).
+    Gemini,
+    /// Lane 3: Anthropic Messages API (`x-api-key` header).
+    Anthropic,
+    /// Offline deterministic heuristic mock backend (tests & zero-network `dry-run`).
+    Mock,
+}
+
+impl ProviderKind {
+    /// Stable CLI/env identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AcpSideSession => "acp-side-session",
+            Self::HarnessCli => "harness-cli",
+            Self::OpenAiCompat => "openai-compat",
+            Self::Gemini => "gemini",
+            Self::Anthropic => "anthropic",
+            Self::Mock => "mock",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "acp-side-session" | "acp" | "side-session" => Ok(Self::AcpSideSession),
+            "harness-cli" | "agy" | "cli" => Ok(Self::HarnessCli),
+            "openai-compat" | "openai" | "local" | "ollama" | "apexrouter" => {
+                Ok(Self::OpenAiCompat)
+            }
+            "gemini" | "google" => Ok(Self::Gemini),
+            "anthropic" | "claude" => Ok(Self::Anthropic),
+            "mock" | "offline" => Ok(Self::Mock),
+            other => anyhow::bail!(
+                "unknown provider '{other}' (expected acp-side-session, harness-cli, openai-compat, gemini, anthropic, or mock)"
+            ),
+        }
+    }
+}
+
+/// Configuration for the frontline transpiler across all 3 lanes.
+///
+/// Implements custom `Debug` so `api_key` is NEVER printed in logs or panic messages (Doctrine #6).
+#[derive(Clone, PartialEq, Eq)]
+pub struct TranspilerConfig {
+    pub provider: Option<ProviderKind>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub harness_bin: String,
+    pub harness_effort: Option<String>,
+    pub timeout_secs: u64,
+}
+
+impl Default for TranspilerConfig {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            base_url: None,
+            model: None,
+            api_key: None,
+            harness_bin: "agy".to_string(),
+            harness_effort: Some("low".to_string()),
+            timeout_secs: 45,
+        }
+    }
+}
+
+impl fmt::Debug for TranspilerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_key = self
+            .api_key
+            .as_ref()
+            .map(|k| format!("<redacted len={}>", k.len()));
+        f.debug_struct("TranspilerConfig")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &redacted_key)
+            .field("harness_bin", &self.harness_bin)
+            .field("harness_effort", &self.harness_effort)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl TranspilerConfig {
+    /// Resolves which frontline provider lane to use given explicit settings and execution context.
+    ///
+    /// - Inside ACP `wrap`/`proxy`, defaults to zero-API-key `AcpSideSession` if no external HTTP/CLI provider is configured.
+    /// - In standalone CLI (`dry-run`), selects explicit provider/base_url/API key, or `HarnessCli` when configured/present.
+    #[must_use]
+    pub fn resolve_provider(&self, in_acp_proxy: bool) -> Option<ProviderKind> {
+        if let Some(explicit) = self.provider {
+            return Some(explicit);
+        }
+        if self
+            .base_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        {
+            return Some(ProviderKind::OpenAiCompat);
+        }
+        if std::env::var("GEMINI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Some(ProviderKind::Gemini);
+        }
+        if std::env::var("OPENAI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Some(ProviderKind::OpenAiCompat);
+        }
+        if std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Some(ProviderKind::Anthropic);
+        }
+        if in_acp_proxy {
+            Some(ProviderKind::AcpSideSession)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the API key for a specific cloud/HTTP provider without logging it.
+    #[must_use]
+    pub fn resolve_api_key(&self, kind: ProviderKind) -> Option<String> {
+        if let Some(ref explicit) = self.api_key
+            && !explicit.trim().is_empty()
+        {
+            return Some(explicit.clone());
+        }
+        let env_name = match kind {
+            ProviderKind::Gemini => "GEMINI_API_KEY",
+            ProviderKind::OpenAiCompat => "OPENAI_API_KEY",
+            ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+            ProviderKind::AcpSideSession | ProviderKind::HarnessCli | ProviderKind::Mock => {
+                return None;
+            }
+        };
+        std::env::var(env_name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +331,35 @@ mod tests {
             );
         }
         assert!(CheckpointPolicy::from_str("sometimes").is_err());
+    }
+
+    #[test]
+    fn provider_kind_parses_and_config_debug_redacts_api_key() {
+        for kind in [
+            ProviderKind::AcpSideSession,
+            ProviderKind::HarnessCli,
+            ProviderKind::OpenAiCompat,
+            ProviderKind::Gemini,
+            ProviderKind::Anthropic,
+            ProviderKind::Mock,
+        ] {
+            assert_eq!(ProviderKind::from_str(kind.as_str()).expect("parses"), kind);
+        }
+        assert_eq!(
+            ProviderKind::from_str("apexrouter").unwrap(),
+            ProviderKind::OpenAiCompat
+        );
+        assert_eq!(
+            ProviderKind::from_str("agy").unwrap(),
+            ProviderKind::HarnessCli
+        );
+
+        let cfg = TranspilerConfig {
+            api_key: Some("super-secret-token-12345".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-token"));
+        assert!(dbg.contains("<redacted len=24>"));
     }
 }
