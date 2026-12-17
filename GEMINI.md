@@ -91,7 +91,8 @@ cargo build --workspace
 
 | File | Load when working on |
 |------|----------------------|
-| [`docs/CHARTER.md`](docs/CHARTER.md) | **Binding decisions `D1`–`D10`, scope fence, phases — read before non-trivial work** |
+| [`docs/CHARTER.md`](docs/CHARTER.md) | **Binding decisions `D1`–`D11`, scope fence, phases — read before non-trivial work** |
 | [`docs/design.md`](docs/design.md) | **The contract** — ACP wire hooks, transpiler schema, packs, SQLite ledger, shadow git |
+| [`docs/voice-design.md`](docs/voice-design.md) | **The S6 voice contract** — duplex barge-in state machine, Gemini Live / Grok / Local cascade, hardware doctor |
 | [`docs/gotchas.md`](docs/gotchas.md) | **Any subsystem change — grep it first** |
-| [`BACKLOG.md`](BACKLOG.md) | Outstanding slices (`S0`–`S6`) and post-v1 parking |
+| [`BACKLOG.md`](BACKLOG.md) | Outstanding slices (`S0`–`S6c`) and post-v1 parking |

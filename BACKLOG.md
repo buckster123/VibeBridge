@@ -15,9 +15,15 @@
 
 ---
 
-## Post-v1 parking
+## v0.2 — S6 Full-Duplex Voice Companion ("xQc-Proof" Barge-In & Boomer-Proof Onboarding)
 
-- **S6 — Optional Voice & Prosody Companion (Milestone 5 Stretch)**: Separate optional crate `crates/vibebridge-voice` (`cpal` + `whisper-rs`) for push-to-talk + vocal volume/repetition emphasis tagging (`[emphasis: high]`) before sending prompts over ACP.
+- [x] **S6a — Voice Core, Hardware Doctor, PipeWire I/O & Safe Setup** *(2026-12-17)*: Amended `docs/CHARTER.md` with binding decision `D11` and authored `docs/voice-design.md`. Added `crates/vibebridge-voice` with pure `DuplexController` (`Idle`→`Listening`→`Staging`→`Dispatched`→`Interrupting`, PCM16 RMS/dBFS prosody tagging, interruptible 1.2s grace window, mid-flight cancel & rollback-undo triggers), `HardwareProfile::probe` + pure `recommend` engine, `AudioBackendKind` (PipeWire `pw-record`/`pw-play` preferred, ALSA fallback, `<20ms` kill-on-barge-in `InterruptibleSpeaker`), and redacted `VoiceKeyStore` + atomic `chmod 0600` `~/.config/vibebridge/env`. Wired `vibebridge voice doctor | devices | setup` and verified live on Ryzen AI 5 340 + Radeon 840M iGPU + PipeWire + live `apex-stt`/`apex-tts` sidecars (43/43 tests green).
+- [ ] **S6b — Pluggable Streaming Voice Backends**: Define `VoiceEngine` trait and implement Google Gemini Live (`gemini-3.1-flash-live-preview` `BidiGenerateContent` WS), xAI Grok Voice / OpenAI Realtime (`/v1/realtime` WS), and Local PipeWire Smart Cascade (`apex-stt` / `whisper-cpp` + 3-lane transpiler + `apex-tts` / `pocket-tts` / `espeak-ng`) + Local Duplex WS bridge, with offline frame + loopback mock WS tests.
+- [ ] **S6c — Live Voice-to-ACP Session, Barge-In Wiring & Terminal HUD**: Implement `vibebridge voice start -- <agent-cmd>` bridging real mic/speaker + `VoiceEngine` directly into embedded `ConductorImpl` + `VibeBridgeProxy` (`session/prompt`, `session/cancel`, Shadow Git `/undo`, `/mode`, `/pack promote`), terminal Voice HUD with keyboard controls, offline end-to-end voice-to-ACP barge-in test, release binary rebuild, and README polish.
+
+---
+
+## Post-v0.2 parking
+
 - **ACP v2 Protocol Router**: Dual v1/v2 `Proxy.protocol_router()` once ACP v2 exits `unstable_protocol_v2` and major editors adopt it.
-- **Subprocess CLI Frontline Backend**: Optional `agy -p --json-schema` / local `llama-cli` frontline provider for zero-API-key local users.
 - **Community Pack Registry / `vibebridge pack add`**: Pull shareable domain packs (Godot, Roblox/Luau, Audio DSP, Music/Shaders) from Git URLs.
