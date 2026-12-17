@@ -35,3 +35,11 @@
 ## SQLite Mastery Ledger
 
 - **SQLite `PRIMARY KEY` / `UNIQUE` treats `NULL != NULL`.** In `personal_slang(phrase, workspace_hash)`, represent global slang with `workspace_hash TEXT NOT NULL DEFAULT ''` (empty string) rather than `NULL` so `ON CONFLICT(phrase, workspace_hash)` actually deduplicates global entries — **don't use nullable columns in composite SQLite primary keys.**
+
+## Full-Duplex Voice (`vibebridge-voice`)
+
+- **Gemini Live `BidiGenerateContent` WebSocket auth requires `?key=` query param, NOT `x-goog-api-key` header.** Google's REST endpoints accept `x-goog-api-key`, but the `BidiGenerateContent` WebSocket upgrade rejects header-only auth with "Method doesn't allow unregistered callers". Build the `?key=` URL only right before `connect_async`, NEVER log the URL, and ALWAYS pass connection errors through `sanitize_secret()` — **don't switch Gemini Live WS to `x-goog-api-key` header alone or log raw WS URLs.**
+- **Gemini Live `BidiGenerateContent` frequently sends JSON inside WebSocket `Binary` frames.** Always handle BOTH `Message::Text` AND UTF-8 `Message::Binary` in the WS receive loop — **don't ignore `Message::Binary` frames.**
+- **`apex-tts` (Kokoro) returns 24 kHz `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`, 40-byte `fmt `) IEEE float32 WAV (subformat `3`), NOT PCM16 (`1`).** Always decode WAV bytes with `audio::decode_wav_to_pcm16_24k_mono()` (handles PCM16 + IEEE float32 + `0xFFFE` extensible subformat + channel downmix + resampling to 24 kHz `s16le`) — **don't strip 44 header bytes or assume format tag `1` only.**
+- **xAI Grok Voice & OpenAI Realtime default to 24 kHz PCM16 input, while VibeBridge mic capture is universally 16 kHz.** Always upsample 16 kHz -> 24 kHz via `audio::resample_pcm16_mono()` inside `realtime_ws.rs` before `input_audio_buffer.append` — **don't stream raw 16 kHz PCM into a 24 kHz Realtime session.**
+- **Rust 1.100+ clippy enforces `clippy::chunks_exact_to_as_chunks` and `cargo::unused_dependencies`.** Use `slice.as_chunks::<N>()` instead of `slice.chunks_exact(N)` for constant sizes, and keep every crate `Cargo.toml` free of unused dependencies.
