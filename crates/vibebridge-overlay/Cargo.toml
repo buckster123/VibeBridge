@@ -14,3 +14,4 @@ eframe.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 vibebridge-core = { path = "../vibebridge-core" }
+wgpu.workspace = true
